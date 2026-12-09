@@ -372,7 +372,11 @@ async function playeroSoloRendicion(
   const user = c.get('user');
   if (user?.role === 'store_manager') {
     const path = c.req.path;
-    if (path !== '/operativa' && !path.startsWith('/operativa/rendicion')) {
+    const allowed =
+      path === '/operativa' ||
+      path.startsWith('/operativa/rendicion') ||
+      path.startsWith('/operativa/ordenes');
+    if (!allowed) {
       return render(
         c,
         'Sin permiso',

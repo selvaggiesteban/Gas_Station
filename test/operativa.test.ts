@@ -109,7 +109,7 @@ describe('operativa', () => {
     expect(html).toContain('/operativa/caja');
     expect(html).not.toContain('Stock de lubricantes');
     expect(html).not.toContain('Resumen de ventas');
-    expect(html).not.toContain('Rendición de turno');
+    expect(html).toContain('Rendición de turno');
     expect(html).not.toContain('Sorteo');
     expect(html).not.toContain('/operativa/sorteo');
   });

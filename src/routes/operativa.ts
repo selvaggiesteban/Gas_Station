@@ -57,6 +57,18 @@ const FUEL_LABELS: Record<Fuel, string> = {
   gnc: 'GNC',
 };
 
+const STATUS_LABELS: Record<string, string> = {
+  pending: 'Pendiente',
+  paid: 'Pagado',
+  cancelled: 'Cancelado',
+  refunded: 'Reembolsado',
+};
+
+const PAYMENT_LABELS: Record<string, string> = {
+  efectivo: 'Efectivo',
+  mercadopago: 'Mercado Pago',
+};
+
 const DAY_FMT = new Intl.DateTimeFormat('es-AR', {
   day: '2-digit',
   month: '2-digit',
@@ -391,6 +403,7 @@ operativaRoutes.use(
 
 operativaRoutes.get('/operativa', async (c) => {
   const db = dbOf(c);
+  const user = c.get('user')!;
   const access = await resolveStore(c, db, c.req.query('tienda'));
   if ('error' in access) return denied(c, access.error);
   const storeId = access.storeId;
@@ -401,83 +414,347 @@ operativaRoutes.get('/operativa', async (c) => {
     .limit(1);
   const storeName = storeRows[0]?.name ?? '—';
 
-  const [cash, daily, shift] = await Promise.all([
+  const isAdmin = user.role === 'admin';
+  const isGestor = user.role === 'store_manager';
+
+  // Admin: vista original con cards
+  if (isAdmin) {
+    const [cash, daily, shift] = await Promise.all([
+      db
+        .select()
+        .from(cashDays)
+        .where(eq(cashDays.storeId, storeId))
+        .orderBy(desc(cashDays.reportDate), desc(cashDays.id))
+        .limit(1),
+      db
+        .select()
+        .from(dailyActivities)
+        .where(eq(dailyActivities.storeId, storeId))
+        .orderBy(desc(dailyActivities.reportDate), desc(dailyActivities.id))
+        .limit(1),
+      db
+        .select()
+        .from(shiftReports)
+        .where(eq(shiftReports.storeId, storeId))
+        .orderBy(desc(shiftReports.reportDate), desc(shiftReports.id))
+        .limit(1),
+    ]);
+
+    const indexCard = (
+      title: string,
+      desc: string,
+      href: string,
+      summary: string,
+    ): string => `<div class="card">
+      <h2>${title}</h2>
+      <p class="muted">${desc}</p>
+      <p>${summary}</p>
+      <a class="btn secondary" href="${href}" style="margin-top:0.25rem">Abrir módulo</a>
+    </div>`;
+
+    const rendicionCard = indexCard(
+      'Rendición de turno',
+      'Lecturas de mangueras y puente de medición.',
+      '/operativa/rendicion',
+      shift[0]
+        ? `${fmtDay(shift[0].reportDate)} · Turno ${SHIFT_LABELS[shift[0].shift]} · Ventas ${formatArs(shift[0].totalSalesCents)}`
+        : NO_DATA,
+    );
+
+    const cards = [
+      indexCard(
+        'Resumen diario',
+        'Matriz de GNC, facturación y recaudación del día.',
+        '/operativa/resumen-diario',
+        daily[0]
+          ? `${fmtDay(daily[0].reportDate)} · Turno ${SHIFT_LABELS[daily[0].shift] ?? daily[0].shift} · GNC ${daily[0].gncVolume} m³`
+          : NO_DATA,
+      ),
+      indexCard(
+        'Caja diaria',
+        'Apertura y cierre de caja por día y tienda.',
+        '/operativa/caja',
+        cash[0]
+          ? `${fmtDay(cash[0].reportDate)} · ${cash[0].status === 'open' ? 'Abierta' : 'Cerrada'} · Apertura ${formatArs(cash[0].openingCents)}${cash[0].differenceCents !== null ? ` · Diferencia ${formatArs(cash[0].differenceCents)}` : ''}`
+          : NO_DATA,
+      ),
+      rendicionCard,
+    ].join('');
+
+    return render(
+      c,
+      'Operativa',
+      `<div class="card">
+        <h1>Operativa diaria</h1>
+        <p class="muted">Resumen diario y caja del día. Tienda activa: <strong>${escapeHtml(storeName)}</strong>.</p>
+        <a class="btn secondary" href="/app">Volver al inicio</a>
+      </div>
+      ${cards}`,
+    );
+  }
+
+  // Gestor (store_manager): vista unificada Órdenes + Rendiciones
+  // Cargar datos para ambas secciones
+  const [ordenes, rendiciones] = await Promise.all([
     db
-      .select()
-      .from(cashDays)
-      .where(eq(cashDays.storeId, storeId))
-      .orderBy(desc(cashDays.reportDate), desc(cashDays.id))
-      .limit(1),
-    db
-      .select()
-      .from(dailyActivities)
-      .where(eq(dailyActivities.storeId, storeId))
-      .orderBy(desc(dailyActivities.reportDate), desc(dailyActivities.id))
-      .limit(1),
+      .select({
+        id: orders.id,
+        number: orders.number,
+        createdAt: orders.createdAt,
+        userId: orders.userId,
+        userName: users.name,
+        userEmail: users.email,
+        status: orders.status,
+        paymentMethod: orders.paymentMethod,
+        totalCents: orders.totalCents,
+      })
+      .from(orders)
+      .innerJoin(users, eq(orders.userId, users.id))
+      .where(eq(orders.storeId, storeId))
+      .orderBy(desc(orders.createdAt), desc(orders.id))
+      .limit(50),
     db
       .select()
       .from(shiftReports)
       .where(eq(shiftReports.storeId, storeId))
       .orderBy(desc(shiftReports.reportDate), desc(shiftReports.id))
-      .limit(1),
+      .limit(50),
   ]);
 
-  const indexCard = (
-    title: string,
-    desc: string,
-    href: string,
-    summary: string,
-  ): string => `<div class="card">
-    <h2>${title}</h2>
-    <p class="muted">${desc}</p>
-    <p>${summary}</p>
-    <a class="btn secondary" href="${href}" style="margin-top:0.25rem">Abrir módulo</a>
-  </div>`;
+  // Productos activos para formulario de orden
+  const productos = await db
+    .select({ id: products.id, name: products.name, priceCents: products.priceCents, stock: products.stock })
+    .from(products)
+    .where(eq(products.active, true))
+    .orderBy(asc(products.name), asc(products.id));
 
-  const isAdmin = c.get('user')?.role === 'admin';
+  // Clientes activos (playeros) para formulario de orden
+  const clientes = await db
+    .select({ id: users.id, name: users.name, email: users.email })
+    .from(users)
+    .where(and(eq(users.active, true), eq(users.role, 'customer')))
+    .orderBy(asc(users.name), asc(users.id));
 
-  const rendicionCard = indexCard(
-    'Rendición de turno',
-    'Lecturas de mangueras y puente de medición.',
-    '/operativa/rendicion',
-    shift[0]
-      ? `${fmtDay(shift[0].reportDate)} · Turno ${SHIFT_LABELS[shift[0].shift]} · Ventas ${formatArs(shift[0].totalSalesCents)}`
-      : NO_DATA,
-  );
+  const ordenesHtml = ordenes
+    .map(
+      (o) => `<tr>
+      <td style="${TD}">${fmtDay(o.createdAt)}</td>
+      <td style="${TD}">${escapeHtml(o.userName)} · ${escapeHtml(o.userEmail)}</td>
+      <td style="${TD}">${escapeHtml(o.number)}</td>
+      <td style="${TD}">${escapeHtml(STATUS_LABELS[o.status] ?? o.status)}</td>
+      <td style="${TD}">${escapeHtml(PAYMENT_LABELS[o.paymentMethod] ?? o.paymentMethod)}</td>
+      <td style="${TD_NUM}">${formatArs(o.totalCents)}</td>
+    </tr>`,
+    )
+    .join('');
 
-  // El playero solo carga rendiciones; el admin maneja caja y resumen diario.
-  const cards = (
-    isAdmin
-      ? [
-          indexCard(
-            'Resumen diario',
-            'Matriz de GNC, facturación y recaudación del día.',
-            '/operativa/resumen-diario',
-            daily[0]
-              ? `${fmtDay(daily[0].reportDate)} · Turno ${SHIFT_LABELS[daily[0].shift] ?? daily[0].shift} · GNC ${daily[0].gncVolume} m³`
-              : NO_DATA,
-          ),
-          indexCard(
-            'Caja diaria',
-            'Apertura y cierre de caja por día y tienda.',
-            '/operativa/caja',
-            cash[0]
-              ? `${fmtDay(cash[0].reportDate)} · ${cash[0].status === 'open' ? 'Abierta' : 'Cerrada'} · Apertura ${formatArs(cash[0].openingCents)}${cash[0].differenceCents !== null ? ` · Diferencia ${formatArs(cash[0].differenceCents)}` : ''}`
-              : NO_DATA,
-          ),
-        ]
-      : [rendicionCard]
-  ).join('');
+  const rendicionesHtml = rendiciones
+    .map(
+      (r) => `<tr>
+      <td style="${TD}">${fmtDay(r.reportDate)}</td>
+      <td style="${TD}">${SHIFT_LABELS[r.shift]}</td>
+      <td style="${TD}">${MOMENT_FMT.format(r.shiftStart)}</td>
+      <td style="${TD}">${MOMENT_FMT.format(r.shiftEnd)}</td>
+      <td style="${TD_NUM}">${formatArs(r.totalSalesCents)}</td>
+      <td style="${TD}"><a href="/operativa/rendicion/${r.id}">Ver</a></td>
+    </tr>`,
+    )
+    .join('');
+
+  const opcionesClientes = clientes
+    .map((u) => `<option value="${u.id}">${escapeHtml(u.name)} · ${escapeHtml(u.email)}</option>`)
+    .join('');
+
+  const filasProductos = productos
+    .map(
+      (p) => `<tr>
+      <td style="${TD}">${escapeHtml(p.name)}</td>
+      <td style="${TD_NUM}">${formatArs(p.priceCents)}</td>
+      <td style="${TD}">${p.stock === null ? 'Ilimitado' : p.stock}</td>
+      <td style="${TD_NUM}">
+        <input type="number" name="qty_${p.id}" form="orden-nueva-form" value="" placeholder="0" min="0" step="1" inputmode="numeric" style="max-width:6rem;text-align:right" aria-label="Cantidad de ${escapeHtml(p.name)}">
+      </td>
+    </tr>`,
+    )
+    .join('');
+
+  const hoy = todayInput();
+  const now = new Date();
+  const hour = now.getHours();
+  let currentShift: Shift;
+  if (hour >= 6 && hour < 14) currentShift = 'morning';
+  else if (hour >= 14 && hour < 22) currentShift = 'evening';
+  else currentShift = 'night';
+
+  const gncProduct = await findGncProduct(db);
+  const gncPriceInfo = gncProduct
+    ? `<p class="muted" style="margin:0 0 0.35rem">Precio GNC (desde Tienda): <strong>${formatArs(gncProduct.priceCents)}</strong> /m³</p>
+        <input id="gnc_price" name="gnc_price" type="hidden" value="${(gncProduct.priceCents / 100).toFixed(2)}">`
+    : `<input id="gnc_price" name="gnc_price" type="hidden" value="0">`;
+
+  const storesHtml = await storeOptions(db, storeId);
 
   return render(
     c,
     'Operativa',
     `<div class="card">
-      <h1>Operativa diaria</h1>
-      <p class="muted">${isAdmin ? 'Resumen diario y caja del día.' : 'Cargá la rendición de tu turno.'} Tienda activa: <strong>${escapeHtml(storeName)}</strong>.</p>
-      <a class="btn secondary" href="/app">Volver al inicio</a>
+      <h1>Operativa</h1>
+      <p class="muted">Gestión de órdenes y rendiciones de turno. Tienda: <strong>${escapeHtml(storeName)}</strong>.</p>
     </div>
-    ${cards}`,
+
+    <!-- SECCIÓN 1: ÓRDENES -->
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.5rem">
+        <h2>Órdenes (Lubricantes / Varios)</h2>
+        <button type="button" class="btn" onclick="toggleForm('orden-nueva')">+ Nueva orden</button>
+      </div>
+      <form method="get" action="/operativa/ordenes" class="row" style="gap:0.5rem;margin-bottom:0.5rem;align-items:center">
+        <input type="hidden" name="tienda" value="${storeId}">
+        <input type="date" name="fecha" value="${hoy}" style="width:auto">
+        <button type="submit" style="${SMALL_BTN}">Filtrar</button>
+      </form>
+      <div style="overflow-x:auto">
+      <table class="papel">
+        <thead><tr>
+          <th style="${TH}">Fecha</th>
+          <th style="${TH}">Cliente</th>
+          <th style="${TH}">Nº Orden</th>
+          <th style="${TH}">Estado</th>
+          <th style="${TH}">Pago</th>
+          <th style="${TH}">Total</th>
+        </tr></thead>
+        <tbody>${ordenesHtml || `<tr><td colspan="6" style="${TD}" class="muted">${NO_DATA}</td></tr>`}</tbody>
+      </table>
+      </div>
+
+      <!-- Formulario nueva orden (colapsable) -->
+      <div id="orden-nueva" class="card" style="display:none;margin-top:1rem">
+        <h3>Nueva orden</h3>
+        <p class="muted">Cargá una orden a mano. Queda <strong>pendiente</strong> y el admin la aprueba.</p>
+        <form id="orden-nueva-form" method="post" action="/operativa/ordenes">
+          <input type="hidden" name="tienda" value="${storeId}">
+          <div class="grid" style="gap:0.75rem">
+            <div>
+              <label for="userId">Cliente (playa)</label>
+              <select id="userId" name="userId" required>
+                <option value="">Elegí un cliente…</option>
+                ${opcionesClientes}
+              </select>
+            </div>
+            <div>
+              <label for="pago">Método de pago</label>
+              <select id="pago" name="pago" required>
+                <option value="efectivo">Efectivo</option>
+                <option value="mercadopago">Mercado Pago</option>
+              </select>
+            </div>
+          </div>
+          <div style="margin-top:0.5rem">
+            <label for="notas">Notas (opcional)</label>
+            <textarea id="notas" name="notas" rows="2" maxlength="500"></textarea>
+          </div>
+          <div class="card" style="margin-top:0.75rem">
+            <h4>Productos</h4>
+            <p class="muted">Poné la cantidad de cada producto. Los que quedan en 0 no se agregan.</p>
+            <table class="papel">
+              <thead><tr>
+                <th style="${TH}">Producto</th>
+                <th style="${TH}">Precio</th>
+                <th style="${TH}">Stock</th>
+                <th style="${TH}">Cantidad</th>
+              </tr></thead>
+              <tbody>${filasProductos || `<tr><td colspan="4" style="${TD}" class="muted">No hay productos activos.</td></tr>`}</tbody>
+            </table>
+          </div>
+          <div style="margin-top:0.75rem">
+            <button type="submit" class="btn">Creá la orden</button>
+            <button type="button" class="btn secondary" onclick="toggleForm('orden-nueva')">Cancelar</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- SECCIÓN 2: RENDICIONES DE TURNO -->
+    <div class="card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.5rem">
+        <h2>Rendición de turno (GNC)</h2>
+        <button type="button" class="btn" onclick="toggleForm('rendicion-nueva')">+ Nueva rendición</button>
+      </div>
+      <form method="get" action="/operativa/rendicion" class="row" style="gap:0.5rem;margin-bottom:0.5rem;align-items:center">
+        ${filterBar('/operativa/rendicion', hoy, storesHtml)}
+      </form>
+      <div style="overflow-x:auto">
+      <table class="papel">
+        <thead><tr>
+          <th style="${TH}">Fecha</th>
+          <th style="${TH}">Turno</th>
+          <th style="${TH}">Inicio</th>
+          <th style="${TH}">Fin</th>
+          <th style="${TH}">Ventas</th>
+          <th style="${TH}">Detalle</th>
+        </tr></thead>
+        <tbody>${rendicionesHtml || `<tr><td colspan="6" style="${TD}" class="muted">${NO_DATA}</td></tr>`}</tbody>
+      </table>
+      </div>
+
+      <!-- Formulario nueva rendición (colapsable) -->
+      <div id="rendicion-nueva" class="card" style="display:none;margin-top:1rem">
+        <h3>Nueva rendición de turno</h3>
+        <p class="muted">Completá las lecturas de mangueras y puente. La venta de GNC se calcula automáticamente.</p>
+        <form method="post" action="/operativa/rendicion" id="form-rendicion">
+          <input type="hidden" name="tienda" value="${storeId}">
+          <div class="grid" style="gap:0.75rem">
+            <div>
+              <label for="fecha">Fecha</label>
+              <input id="fecha" name="fecha" type="date" required value="${hoy}">
+            </div>
+            <div>
+              <label for="turno">Turno</label>
+              <select id="turno" name="turno" required>
+                <option value="morning"${currentShift === 'morning' ? ' selected' : ''}>Mañana (06:00–14:00)</option>
+                <option value="evening"${currentShift === 'evening' ? ' selected' : ''}>Tarde (14:00–22:00)</option>
+                <option value="night"${currentShift === 'night' ? ' selected' : ''}>Noche (22:00–06:00)</option>
+              </select>
+            </div>
+            <div>
+              <label for="operador">Operador</label>
+              <input id="operador" name="operador" type="text" required value="${escapeHtml(user.name)}" readonly>
+            </div>
+          </div>
+
+          <h4 style="margin-top:1.25rem">Lecturas de mangueras (GNC)</h4>
+          <p class="muted">Completá una fila por manguera usada en el turno. La venta de GNC se calcula automáticamente (final - inicial) × precio.</p>
+          ${readingsFormHtml()}
+
+          <h4 style="margin-top:1.25rem">Puente de medición</h4>
+          <p class="muted">Ingresá las lecturas del puente al inicio y al fin del turno (m³).</p>
+          <div class="grid" style="gap:0.75rem">
+            <div>
+              <label for="puente_entrante">Puente entrante (m³)</label>
+              <input id="puente_entrante" name="puente_entrante" type="number" step="0.001" min="0" value="" placeholder="0" inputmode="decimal" required>
+            </div>
+            <div>
+              <label for="puente_saliente">Puente saliente (m³)</label>
+              <input id="puente_saliente" name="puente_saliente" type="number" step="0.001" min="0" value="" placeholder="0" inputmode="decimal" required>
+            </div>
+          </div>
+
+          ${gncPriceInfo}
+          <div style="margin-top:1rem">
+            <button type="submit" class="btn">Guardar rendición</button>
+            <button type="button" class="btn secondary" onclick="toggleForm('rendicion-nueva')">Cancelar</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <script>
+      function toggleForm(id) {
+        const el = document.getElementById(id);
+        if (!el) return;
+        el.style.display = el.style.display === 'none' ? 'block' : 'none';
+      }
+    </script>`,
   );
 });
 

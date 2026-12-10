@@ -22,7 +22,14 @@ import {
   stores,
   users,
 } from '../db/schema';
-import { ensureDefaultStore } from '../services/orders';
+import {
+  decrementStockGuard,
+  ensureDefaultStore,
+  findAutoGestor,
+  insertOrderItems,
+  insertOrderWithRetry,
+  restoreStock,
+} from '../services/orders';
 import pdfMake from 'pdfmake/build/pdfmake';
 import pdfFonts from 'pdfmake/build/vfs_fonts';
 
@@ -498,6 +505,13 @@ operativaRoutes.get('/operativa', async (c) => {
   }
 
   // Gestor (store_manager): vista unificada Órdenes + Rendiciones
+  // Filtro opcional por fecha (formulario "Filtrar" de la sección Órdenes)
+  const fechaQ = str(c.req.query('fecha'));
+  const diaFiltro = fechaQ ? dayStart(fechaQ) : null;
+  if (fechaQ && !diaFiltro) {
+    return fail(c, 'Operativa', 'Ingresá una fecha válida.', '/operativa');
+  }
+
   // Cargar datos para ambas secciones
   const [ordenes, rendiciones] = await Promise.all([
     db
@@ -514,7 +528,15 @@ operativaRoutes.get('/operativa', async (c) => {
       })
       .from(orders)
       .innerJoin(users, eq(orders.userId, users.id))
-      .where(eq(orders.storeId, storeId))
+      .where(
+        diaFiltro
+          ? and(
+              eq(orders.storeId, storeId),
+              gte(orders.createdAt, diaFiltro),
+              lt(orders.createdAt, nextDay(diaFiltro)),
+            )
+          : eq(orders.storeId, storeId),
+      )
       .orderBy(desc(orders.createdAt), desc(orders.id))
       .limit(50),
     db
@@ -614,7 +636,7 @@ operativaRoutes.get('/operativa', async (c) => {
       </div>
       <form method="get" action="/operativa/ordenes" class="row" style="gap:0.5rem;margin-bottom:0.5rem;align-items:center">
         <input type="hidden" name="tienda" value="${storeId}">
-        <input type="date" name="fecha" value="${hoy}" style="width:auto">
+        <input type="date" name="fecha" value="${fechaQ || hoy}" style="width:auto">
         <button type="submit" style="${SMALL_BTN}">Filtrar</button>
       </form>
       <div style="overflow-x:auto">
@@ -650,6 +672,15 @@ operativaRoutes.get('/operativa', async (c) => {
               <select id="pago" name="pago" required>
                 <option value="efectivo">Efectivo</option>
                 <option value="mercadopago">Mercado Pago</option>
+              </select>
+            </div>
+            <div>
+              <label for="turno">Turno</label>
+              <select id="turno" name="turno" required>
+                <option value="">Elegí un turno…</option>
+                <option value="morning">Mañana (06:00–14:00)</option>
+                <option value="evening">Tarde (14:00–22:00)</option>
+                <option value="night">Noche (22:00–06:00)</option>
               </select>
             </div>
           </div>
@@ -743,6 +774,39 @@ operativaRoutes.get('/operativa', async (c) => {
             </div>
           </div>
 
+          <h4 style="margin-top:1.25rem">Recaudación ensobrada</h4>
+          <p class="muted">Registrá el importe de cada sobre (máx. 6).</p>
+          <div class="grid">
+            <div>
+              <label for="sobre1_importe">Sobre 1 - Importe (pesos)</label>
+              <input id="sobre1_importe" name="sobre1_importe" type="number" step="0.01" min="0" value="" placeholder="0" inputmode="decimal">
+            </div>
+            <div>
+              <label for="sobre2_importe">Sobre 2 - Importe (pesos)</label>
+              <input id="sobre2_importe" name="sobre2_importe" type="number" step="0.01" min="0" value="" placeholder="0" inputmode="decimal">
+            </div>
+            <div>
+              <label for="sobre3_importe">Sobre 3 - Importe (pesos)</label>
+              <input id="sobre3_importe" name="sobre3_importe" type="number" step="0.01" min="0" value="" placeholder="0" inputmode="decimal">
+            </div>
+            <div>
+              <label for="sobre4_importe">Sobre 4 - Importe (pesos)</label>
+              <input id="sobre4_importe" name="sobre4_importe" type="number" step="0.01" min="0" value="" placeholder="0" inputmode="decimal">
+            </div>
+            <div>
+              <label for="sobre5_importe">Sobre 5 - Importe (pesos)</label>
+              <input id="sobre5_importe" name="sobre5_importe" type="number" step="0.01" min="0" value="" placeholder="0" inputmode="decimal">
+            </div>
+            <div>
+              <label for="sobre6_importe">Sobre 6 - Importe (pesos)</label>
+              <input id="sobre6_importe" name="sobre6_importe" type="number" step="0.01" min="0" value="" placeholder="0" inputmode="decimal">
+            </div>
+            <div style="grid-column:1/-1">
+              <label for="total_ensobrado">Total ensobrado (pesos)</label>
+              <input id="total_ensobrado" name="total_ensobrado" type="number" step="0.01" min="0" value="" placeholder="0" readonly style="background:#f4f4f5;font-weight:700">
+            </div>
+          </div>
+
           ${gncPriceInfo}
           <div style="margin-top:1rem">
             <button type="submit" class="btn">Guardar rendición</button>
@@ -758,9 +822,122 @@ operativaRoutes.get('/operativa', async (c) => {
         if (!el) return;
         el.style.display = el.style.display === 'none' ? 'block' : 'none';
       }
+      function cents(v) { return Math.round(parseFloat(v || 0) * 100); }
+      function fmt(v) { return (v/100).toFixed(2); }
+      function calcEns() {
+        var total = 0;
+        for (var i=1; i<=6; i++) {
+          total += cents(document.getElementById('sobre'+i+'_importe').value);
+        }
+        document.getElementById('total_ensobrado').value = fmt(total);
+      }
+      document.querySelectorAll('input[name^="sobre"][name$="_importe"]').forEach(function(el) {
+        el.addEventListener('input', calcEns);
+      });
     </script>`,
   );
 });
+
+
+// GET /operativa/ordenes - Historial de órdenes del gestor (plan 4/12).
+// La vista unificada vive en GET /operativa; acá redirigimos conservando los filtros.
+operativaRoutes.get('/operativa/ordenes', async (c) => {
+  const params = new URLSearchParams();
+  const tienda = str(c.req.query('tienda'));
+  const fecha = str(c.req.query('fecha'));
+  if (tienda) params.set('tienda', tienda);
+  if (fecha) params.set('fecha', fecha);
+  const qs = params.toString();
+  return c.redirect(qs ? `/operativa?${qs}` : '/operativa');
+});
+
+// POST /operativa/ordenes - Crear orden desde gestor
+operativaRoutes.post('/operativa/ordenes', async (c) => {
+  const db = dbOf(c);
+  const user = c.get('user')!;
+  const body = await c.req.parseBody();
+  const access = await resolveStore(c, db, body.tienda);
+  if ('error' in access) return denied(c, access.error);
+  const storeId = access.storeId;
+
+  const userId = Number(str(body.userId));
+  const turno = str(body.turno);
+  const pago = str(body.pago);
+  const notas = str(body.notas);
+
+  if (!Number.isInteger(userId) || userId <= 0) {
+    return fail(c, 'Órdenes', 'Elegí un cliente.', '/operativa');
+  }
+  if (!isShift(turno)) {
+    return fail(c, 'Órdenes', 'Elegí un turno válido.', '/operativa');
+  }
+  if (pago !== 'efectivo' && pago !== 'mercadopago') {
+    return fail(c, 'Órdenes', 'Elegí un método de pago válido.', '/operativa');
+  }
+
+  const clienteRows = await db
+    .select({ id: users.id, active: users.active })
+    .from(users)
+    .where(eq(users.id, userId))
+    .limit(1);
+  if (!clienteRows[0] || !clienteRows[0].active) {
+    return fail(c, 'Órdenes', 'El cliente elegido no existe o está inactivo.', '/operativa');
+  }
+
+  const productoRows = await db
+    .select()
+    .from(products)
+    .where(eq(products.active, true));
+  const lines = productoRows
+    .map((p) => ({ product: p, qty: Number(str(body[`qty_${p.id}`])) || 0 }))
+    .filter((l) => l.qty > 0);
+  if (lines.length === 0) {
+    return fail(c, 'Órdenes', 'Poné la cantidad de al menos un producto.', '/operativa');
+  }
+  for (const line of lines) {
+    if (!Number.isInteger(line.qty) || line.qty < 0) {
+      return fail(c, 'Órdenes', 'Las cantidades tienen que ser números enteros.', '/operativa');
+    }
+    if (line.product.stock !== null && line.product.stock < line.qty) {
+      return fail(c, 'Órdenes', `No hay stock suficiente de "${escapeHtml(line.product.name)}" (disponible: ${line.product.stock}).`, '/operativa');
+    }
+  }
+
+  const subtotalCents = lines.reduce(
+    (acc, l) => acc + l.product.priceCents * l.qty,
+    0,
+  );
+
+  // Decrementar stock
+  const stock = await decrementStockGuard(db, lines);
+  if (!stock.ok) {
+    return fail(c, 'Órdenes', escapeHtml(stock.error), '/operativa');
+  }
+
+  let order;
+  try {
+    const me = c.get('user')!;
+    const gestorId = me.role === 'store_manager' ? me.id : await findAutoGestor(db, storeId);
+    order = await insertOrderWithRetry(db, {
+      userId,
+      storeId,
+      gestorId,
+      subtotalCents,
+      discountCents: 0,
+      totalCents: subtotalCents,
+      couponId: null,
+      paymentMethod: pago,
+      notes: notas || null,
+    });
+    await insertOrderItems(db, order.id, lines);
+  } catch (err) {
+    await restoreStock(db, stock.decremented);
+    throw err;
+  }
+
+  return c.redirect('/operativa?aviso=nueva');
+});
+
 
 const CAJA_MAX_FILAS = 60;
 
@@ -943,15 +1120,15 @@ operativaRoutes.get('/operativa/caja', async (c) => {
       .orderBy(asc(cashLines.sort), asc(cashLines.id)),
     db
       .select()
-      .from(salesSummaries)
+      .from(shiftReports)
       .where(
         and(
-          eq(salesSummaries.storeId, access.storeId),
-          gte(salesSummaries.reportDate, selected),
-          lt(salesSummaries.reportDate, nextDay(selected)),
+          eq(shiftReports.storeId, access.storeId),
+          gte(shiftReports.reportDate, selected),
+          lt(shiftReports.reportDate, nextDay(selected)),
         ),
       )
-      .orderBy(asc(salesSummaries.shift)),
+      .orderBy(asc(shiftReports.shift)),
     db
       .select()
       .from(cashDays)
@@ -993,9 +1170,9 @@ operativaRoutes.get('/operativa/caja', async (c) => {
   const turnoTarde = turnos.find(t => t.shift === 'evening');
   const turnoNoche = turnos.find(t => t.shift === 'night');
   const totalTurnos =
-    (turnoManana?.totalCents ?? 0) +
-    (turnoTarde?.totalCents ?? 0) +
-    (turnoNoche?.totalCents ?? 0);
+    (turnoManana?.totalSalesCents ?? 0) +
+    (turnoTarde?.totalSalesCents ?? 0) +
+    (turnoNoche?.totalSalesCents ?? 0);
 
   // Banco (Mercado Pago): auto-poblado desde órdenes MP pagadas del día
   const totalBanco = mpOrders[0]?.totalCents ?? 0;
@@ -1034,9 +1211,9 @@ operativaRoutes.get('/operativa/caja', async (c) => {
   // Filas de entrada para la tabla de solo lectura
   const entradasRows = [
     { label: 'SALDO DÍA ANTERIOR', amount: prevOpening, isSubtotal: false },
-    { label: 'TURNO MAÑANA', amount: turnoManana?.totalCents ?? 0, isSubtotal: false },
-    { label: 'TURNO TARDE', amount: turnoTarde?.totalCents ?? 0, isSubtotal: false },
-    { label: 'TURNO NOCHE', amount: turnoNoche?.totalCents ?? 0, isSubtotal: false },
+    { label: 'TURNO MAÑANA', amount: turnoManana?.totalSalesCents ?? 0, isSubtotal: false },
+    { label: 'TURNO TARDE', amount: turnoTarde?.totalSalesCents ?? 0, isSubtotal: false },
+    { label: 'TURNO NOCHE', amount: turnoNoche?.totalSalesCents ?? 0, isSubtotal: false },
     { label: 'TOTAL TURNOS', amount: totalTurnos, isSubtotal: true },
     // BANCO (Mercado Pago) - auto-poblado, NO suma a entradas, se muestra solo informativo
     { label: 'BANCO (Mercado Pago)', amount: totalBanco, isSubtotal: false },

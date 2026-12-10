@@ -23,7 +23,6 @@ import {
   notifications,
   pointLogs,
   raffleCoupons,
-  salesSummaries,
   shiftReports,
   stores,
   users,
@@ -119,7 +118,7 @@ async function loadOperativaDashboardHtml(db: Db): Promise<string> {
   const today = utcDayStart(new Date());
   const tomorrow = nextDay(today);
 
-  const [cashRows, salesRows, activityRows, shiftRows, raffle] =
+  const [cashRows, activityRows, shiftRows, raffle] =
     await Promise.all([
       db
         .select()
@@ -132,18 +131,6 @@ async function loadOperativaDashboardHtml(db: Db): Promise<string> {
           ),
         )
         .limit(1),
-      db
-        .select()
-        .from(salesSummaries)
-        .where(
-          and(
-            eq(salesSummaries.storeId, storeId),
-            gte(salesSummaries.reportDate, today),
-            lt(salesSummaries.reportDate, tomorrow),
-          ),
-        )
-        .orderBy(desc(salesSummaries.reportDate), desc(salesSummaries.id))
-        .limit(10),
       db
         .select()
         .from(dailyActivities)
@@ -179,7 +166,9 @@ async function loadOperativaDashboardHtml(db: Db): Promise<string> {
     ]);
 
   const cash = cashRows[0];
-  const salesTotal = salesRows.reduce((acc, r) => acc + r.totalCents, 0);
+  // "Ventas de hoy" = total de las rendiciones cargadas en el día (shift_reports),
+  // la misma fuente que usa la caja y su PDF.
+  const salesTotal = shiftRows.reduce((acc, r) => acc + r.totalSalesCents, 0);
   const gncVolume = activityRows.reduce((acc, r) => acc + r.gncVolume, 0);
   const gncSales = activityRows.reduce((acc, r) => acc + r.gncSalesCents, 0);
   const lastShift = shiftRows[0];
@@ -204,10 +193,10 @@ async function loadOperativaDashboardHtml(db: Db): Promise<string> {
     ),
     statTile(
       'Ventas de hoy',
-      salesRows.length > 0 ? formatArs(salesTotal) : 'Sin carga',
-      salesRows.length > 0
-        ? `${salesRows.length} turno(s) cargado(s)`
-        : 'Cargá el resumen de un turno.',
+      shiftRows.length > 0 ? formatArs(salesTotal) : 'Sin carga',
+      shiftRows.length > 0
+        ? `${shiftRows.length} turno(s) cargado(s)`
+        : 'Cargá la rendición del turno.',
     ),
     statTile(
       'GNC de hoy',

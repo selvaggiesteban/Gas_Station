@@ -141,6 +141,54 @@ describe('operativa', () => {
     expect(htmlPlayero).not.toContain('/operativa/caja');
   });
 
+  it('gestor: /operativa/ordenes redirige a /operativa y el filtro por fecha filtra el historial', async () => {
+    const email = uniqueEmail('gestor-ordenes-filtro');
+    const gestor = await registerAs(
+      'Gestor Ordenes Filtro',
+      email,
+      'store_manager',
+    );
+    const userRow = await env.DB.prepare('select id from users where email = ?')
+      .bind(email)
+      .first<{ id: number }>();
+    const uid = userRow!.id;
+
+    // 1. La ruta (plan 4/12) redirige a la vista unificada conservando filtros
+    const redir = await get('/operativa/ordenes?tienda=1&fecha=2026-12-03', gestor);
+    expect(redir.status).toBe(302);
+    expect(redir.headers.get('location')).toBe('/operativa?tienda=1&fecha=2026-12-03');
+
+    // 2. Dos órdenes en días distintos
+    const n1 = `GS-FILTRO-${Date.now()}-1`;
+    const n2 = `GS-FILTRO-${Date.now()}-2`;
+    await env.DB.prepare(
+      `insert into orders (number, user_id, store_id, payment_method, subtotal_cents, total_cents, created_at)
+       values (?, ?, 1, 'efectivo', 1000, 1000, ?),
+              (?, ?, 1, 'efectivo', 2000, 2000, ?)`,
+    )
+      .bind(n1, uid, Date.UTC(2026, 11, 2), n2, uid, Date.UTC(2026, 11, 3))
+      .run();
+
+    // 3. Sin filtro: muestra todas (decisión reunión 4/12)
+    const todas = await get('/operativa', gestor);
+    expect(todas.status).toBe(200);
+    const htmlTodas = await todas.text();
+    expect(htmlTodas).toContain(n1);
+    expect(htmlTodas).toContain(n2);
+
+    // 4. Con filtro: solo ese día
+    const filtrada = await get('/operativa?fecha=2026-12-02', gestor);
+    expect(filtrada.status).toBe(200);
+    const htmlFiltrada = await filtrada.text();
+    expect(htmlFiltrada).toContain(n1);
+    expect(htmlFiltrada).not.toContain(n2);
+    expect(htmlFiltrada).toContain('value="2026-12-02"');
+
+    // 5. Fecha inválida → 422
+    const invalida = await get('/operativa?fecha=31/12/2026', gestor);
+    expect(invalida.status).toBe(422);
+  });
+
   it('caja: crear, listar y cerrar con diferencia calculada en el servidor', async () => {
     const cookie = await registerAs(
       'Caja Admin',
@@ -236,13 +284,17 @@ describe('operativa', () => {
     const abierta = await post('/operativa/caja', { fecha, apertura: '200' }, cookie);
     expect(abierta.status).toBe(302);
 
-    // 2. Cargar turnos de ventas (morning/evening/night) que alimentan el resumen
+    // 2. Cargar los 3 turnos del día (rendiciones en shift_reports, como en producción)
     await env.DB.prepare(`
-      insert into sales_summaries (store_id, report_date, shift, cash_cents, card_cents, transfer_cents, credit_cents, total_cents, notes)
-      values (1, ?, 'morning', 0, 0, 0, 0, 100000, 'test'),
-             (1, ?, 'evening', 0, 0, 0, 0, 200000, 'test'),
-             (1, ?, 'night', 0, 0, 0, 0, 50000, 'test')
-    `).bind(dia, dia, dia).run();
+      insert into shift_reports (store_id, report_date, shift, shift_start, shift_end, total_sales_cents, notes)
+      values (1, ?, 'morning', ?, ?, 100000, 'test'),
+             (1, ?, 'evening', ?, ?, 200000, 'test'),
+             (1, ?, 'night', ?, ?, 50000, 'test')
+    `).bind(
+      dia, dia, dia + 8 * 3600_000,
+      dia, dia, dia + 8 * 3600_000,
+      dia, dia, dia + 8 * 3600_000,
+    ).run();
 
     // 3. Guardar movimientos manuales vía nueva pantalla
     const guardado = await post(

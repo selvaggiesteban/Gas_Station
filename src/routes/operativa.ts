@@ -996,8 +996,9 @@ function movimientoColumn(
   const cells = lines.map((l, idx) =>
     movimientoRow(side, l.kind, l.detail, (l.amountCents / 100).toFixed(2), idx),
   );
-  for (let i = lines.length; i < 6; i += 1) {
-    cells.push(movimientoRow(side, 'movimiento', '', '', i));
+  // Mínimo 1 fila vacía; el resto se agrega con "+ Agregar fila"
+  if (lines.length === 0) {
+    cells.push(movimientoRow(side, 'movimiento', '', '', 0));
   }
   return `<section>
       <table class="papel" data-side="${side}">

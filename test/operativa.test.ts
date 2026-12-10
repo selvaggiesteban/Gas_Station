@@ -542,6 +542,18 @@ describe('operativa', () => {
     // Control de caja (formulario "Abrí la caja") ya no existe en la pantalla
     expect(html).not.toContain('Control de caja');
     expect(html).not.toContain('Abrí la caja');
+
+    // Formulario: muestra solo las filas cargadas (sin relleno a 6)
+    const form = await get(`/operativa/caja/movimientos?fecha=${fecha}`, cookie);
+    const htmlForm = await form.text();
+    expect((htmlForm.match(/name="entrada_d"/g) ?? []).length).toBe(1); // Alquiler
+    expect((htmlForm.match(/name="salida_d"/g) ?? []).length).toBe(2); // Venta MP + Viaticos
+
+    // Día sin líneas: 1 sola fila vacía por columna (no 6)
+    const formVacio = await get('/operativa/caja/movimientos?fecha=2026-12-12', cookie);
+    const htmlFormVacio = await formVacio.text();
+    expect((htmlFormVacio.match(/name="entrada_d"/g) ?? []).length).toBe(1);
+    expect((htmlFormVacio.match(/name="salida_d"/g) ?? []).length).toBe(1);
   });
 
   it('ventas: crear, listar y editar recalculando el total', async () => {

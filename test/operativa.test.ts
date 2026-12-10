@@ -303,7 +303,7 @@ describe('operativa', () => {
         fecha,
         entrada_d: ['Banco', 'Monedas'],
         entrada_i: ['1500', '50'],
-        entrada_t: ['cuenta', 'cuenta'],
+        entrada_t: ['banco', 'banco'],
         entrada_s: ['0', '1'],
         salida_d: ['ARCA', 'Uniformes'],
         salida_i: ['1000', '200'],
@@ -369,7 +369,7 @@ describe('operativa', () => {
         fecha,
         entrada_d: ['Nuevo Banco'],
         entrada_i: ['500'],
-        entrada_t: ['cuenta'],
+        entrada_t: ['banco'],
         entrada_s: ['0'],
         salida_d: [''],
         salida_i: [''],
@@ -428,6 +428,70 @@ describe('operativa', () => {
     );
     expect(mov403.status).toBe(403);
     expect(await count('cash_lines')).toBe(movAntes);
+  });
+
+  it('caja: guardar tipo "banco" y fila con sort vacío no falla (regresión)', async () => {
+    const cookie = await registerAs(
+      'Caja Banco Regresion',
+      uniqueEmail('caja-banco-reg'),
+      'admin',
+    );
+
+    // Caso A: tipo "banco" (antes: 422 "Tipo banco inválido" — la validación seguía con 'cuenta')
+    const rA = await post(
+      '/operativa/caja/movimientos',
+      {
+        fecha: '2026-12-06',
+        entrada_d: ['Banco MP'],
+        entrada_i: ['1500'],
+        entrada_t: ['banco'],
+        entrada_s: ['0'],
+        salida_d: ['x'],
+        salida_i: ['100'],
+        salida_t: ['movimiento'],
+        salida_s: ['0'],
+      },
+      cookie,
+    );
+    expect(rA.status).toBe(302);
+    const banco = await env.DB.prepare(
+      `select count(*) as n from cash_lines where kind = 'banco' and report_date = ?`,
+    )
+      .bind(Date.UTC(2026, 11, 6))
+      .first<{ n: number }>();
+    expect(banco?.n).toBe(1);
+
+    // Caso B: sort vacío en fila clonada con "+ Agregar fila" (antes: 500 "error interno" por NaN en sort NOT NULL)
+    const rB = await post(
+      '/operativa/caja/movimientos',
+      {
+        fecha: '2026-12-07',
+        entrada_d: ['a', 'b'],
+        entrada_i: ['100', '200'],
+        entrada_t: ['movimiento', 'movimiento'],
+        entrada_s: ['0', ''],
+        salida_d: ['x'],
+        salida_i: ['100'],
+        salida_t: ['movimiento'],
+        salida_s: ['0'],
+      },
+      cookie,
+    );
+    expect(rB.status).toBe(302);
+    const dia7 = await env.DB.prepare(
+      'select count(*) as n from cash_lines where report_date = ?',
+    )
+      .bind(Date.UTC(2026, 11, 7))
+      .first<{ n: number }>();
+    expect(dia7?.n).toBe(3); // 2 entradas + 1 salida
+
+    // El sort inválido quedó saneado con el índice de fila (0, 1)
+    const sorts = await env.DB.prepare(
+      'select sort from cash_lines where report_date = ? order by side, sort',
+    )
+      .bind(Date.UTC(2026, 11, 7))
+      .all<{ sort: number }>();
+    expect(sorts.results.map((r) => r.sort)).toEqual([0, 1, 0]);
   });
 
   it('ventas: crear, listar y editar recalculando el total', async () => {

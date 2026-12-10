@@ -1472,7 +1472,9 @@ operativaRoutes.post('/operativa/caja/movimientos', async (c) => {
       const detalle = (lado.detalles[i] ?? '').trim();
       const importe = (lado.importes[i] ?? '').trim();
       const tipo = (lado.tipos[i] ?? 'movimiento') as CajaKind;
-      const sort = parseInt(lado.sorts[i] ?? String(i), 10);
+      // sort: si el hidden viene vacío (fila clonada con "+ Agregar fila"), usamos el índice
+      const parsedSort = parseInt(lado.sorts[i] ?? '', 10);
+      const sort = Number.isFinite(parsedSort) ? parsedSort : i;
       if (!detalle && !importe) continue;
       if (!detalle) {
         return fail(
@@ -1507,7 +1509,7 @@ operativaRoutes.post('/operativa/caja/movimientos', async (c) => {
           back,
         );
       }
-      if (!['movimiento', 'cuenta', 'referencia'].includes(tipo)) {
+      if (!['movimiento', 'banco', 'referencia'].includes(tipo)) {
         return fail(
           c,
           'Movimientos de caja',

@@ -1174,8 +1174,12 @@ operativaRoutes.get('/operativa/caja', async (c) => {
     (turnoTarde?.totalSalesCents ?? 0) +
     (turnoNoche?.totalSalesCents ?? 0);
 
-  // Banco (Mercado Pago): auto-poblado desde órdenes MP pagadas del día
-  const totalBanco = mpOrders[0]?.totalCents ?? 0;
+  // Banco (Mercado Pago): órdenes MP pagadas del día + salidas manuales tipo "banco"
+  // (venta MP cargada en Movimientos: no suma en Salidas, se traslada a esta fila)
+  const salidasBancos = lineRows.filter(l => l.side === 'salida' && l.kind === 'banco');
+  const totalBanco =
+    (mpOrders[0]?.totalCents ?? 0) +
+    salidasBancos.reduce((a, l) => a + l.amountCents, 0);
 
   // Líneas manuales
   const entradasManuales = lineRows.filter(l => l.side === 'entrada' && l.kind === 'movimiento');
@@ -1265,7 +1269,6 @@ operativaRoutes.get('/operativa/caja', async (c) => {
       ${cabecera}
       ${resumen}
     </div>
-    ${controlCajaHtml(cash, fechaInput)}
     ${historialHtml(historial)}`,
     { notice: aviso(c, 'Resumen de caja guardado.') },
   );
@@ -1363,7 +1366,7 @@ operativaRoutes.get('/operativa/caja/movimientos', async (c) => {
       </div>
       <p class="muted" style="font-size:0.85rem;margin-top:0.5rem">
         <strong>Movimiento</strong> = suma en su columna |
-        <strong>Banco (Mercado Pago)</strong> = no suma en Entradas, resta en Total Neto (se auto-puebla desde órdenes MP) |
+        <strong>Banco (Mercado Pago)</strong> = no suma en su columna; en Salidas se traslada a la fila Banco (Mercado Pago) de Entradas y resta en Total Neto (también se auto-puebla desde órdenes MP) |
         <strong>Referencia</strong> = se muestra pero no suma en Salidas
       </p>
       <button type="submit">Guardá los movimientos</button>
@@ -1382,6 +1385,8 @@ operativaRoutes.get('/operativa/caja/movimientos', async (c) => {
     var e = 0, s = 0;
     Array.prototype.forEach.call(form.querySelectorAll('table[data-side]'), function (t) {
       Array.prototype.forEach.call(t.querySelectorAll('tbody tr'), function (tr) {
+        var sel = tr.querySelector('select');
+        if (sel && sel.value !== 'movimiento') return;
         var input = tr.querySelector('input[type="number"]');
         var c = input ? cents(input) : 0;
         if (t.getAttribute('data-side') === 'entrada') e += c; else s += c;
@@ -3053,7 +3058,12 @@ operativaRoutes.get('/operativa/caja/print', requireRole('admin'), async (c) => 
 
   const cashDay = cash[0];
   const prevOpening = cashDay?.openingCents ?? 0;
-  const totalBanco = mpOrders[0]?.totalCents ?? 0;
+  // Mismo criterio que el HTML: órdenes MP pagadas + salidas manuales tipo "banco" (venta MP)
+  const totalBanco =
+    (mpOrders[0]?.totalCents ?? 0) +
+    lines
+      .filter((l) => l.side === 'salida' && l.kind === 'banco')
+      .reduce((a, l) => a + l.amountCents, 0);
 
   const turnoManana = shiftReportsData.find((t) => t.shift === 'morning');
   const turnoTarde = shiftReportsData.find((t) => t.shift === 'evening');

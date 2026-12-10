@@ -494,6 +494,56 @@ describe('operativa', () => {
     expect(sorts.results.map((r) => r.sort)).toEqual([0, 1, 0]);
   });
 
+  it('caja: salida tipo "banco" se traslada a Banco (Mercado Pago) y desaparece Control de caja', async () => {
+    const cookie = await registerAs(
+      'Caja Traslado Banco',
+      uniqueEmail('caja-traslado'),
+      'admin',
+    );
+    const fecha = '2026-12-11';
+
+    // 1 entrada movimiento + 1 salida banco (venta MP) + 1 salida movimiento
+    const r = await post(
+      '/operativa/caja/movimientos',
+      {
+        fecha,
+        entrada_d: ['Alquiler'],
+        entrada_i: ['1000'],
+        entrada_t: ['movimiento'],
+        entrada_s: ['0'],
+        salida_d: ['Venta M. Pago', 'Viaticos'],
+        salida_i: ['400', '50'],
+        salida_t: ['banco', 'movimiento'],
+        salida_s: ['0', '1'],
+      },
+      cookie,
+    );
+    expect(r.status).toBe(302);
+
+    const vista = await get(`/operativa/caja?fecha=${fecha}`, cookie);
+    expect(vista.status).toBe(200);
+    const html = await vista.text();
+
+    // La venta MP NO se lista en Salidas...
+    expect(html).not.toContain('VENTA M. PAGO');
+    expect(html).toContain('VIATICOS');
+    expect(html).toContain('ALQUILER');
+    // ...pero su importe figura en la fila BANCO (Mercado Pago) de Entradas
+    expect(html).toContain('BANCO (Mercado Pago)');
+    expect(html).toContain(formatArs(40000));
+
+    // Totales: Entradas = 0 + 0 + 100000 · Salidas = 5000 · Día = 95000
+    expect(html).toContain(formatArs(100000));
+    expect(html).toContain(formatArs(5000));
+    expect(html).toContain(formatArs(95000));
+    // Total Neto = 95000 - 40000 (venta MP) = 55000
+    expect(html).toContain(formatArs(55000));
+
+    // Control de caja (formulario "Abrí la caja") ya no existe en la pantalla
+    expect(html).not.toContain('Control de caja');
+    expect(html).not.toContain('Abrí la caja');
+  });
+
   it('ventas: crear, listar y editar recalculando el total', async () => {
     const cookie = await registerAs(
       'Ventas Admin',

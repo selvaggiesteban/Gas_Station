@@ -683,6 +683,10 @@ operativaRoutes.get('/operativa', async (c) => {
                 <option value="night">Noche (22:00–06:00)</option>
               </select>
             </div>
+            <div>
+              <label for="fecha-orden">Fecha</label>
+              <input id="fecha-orden" name="fecha" type="date" required value="${fechaQ || hoy}">
+            </div>
           </div>
           <div style="margin-top:0.5rem">
             <label for="notas">Notas (opcional)</label>
@@ -875,6 +879,13 @@ operativaRoutes.post('/operativa/ordenes', async (c) => {
     return fail(c, 'Órdenes', 'Elegí un método de pago válido.', '/operativa');
   }
 
+  // Fecha efectiva de la orden (opcional, para cargar días anteriores).
+  const fechaRaw = str(body.fecha);
+  const fechaElegida = fechaRaw ? dayStart(fechaRaw) : null;
+  if (fechaRaw && !fechaElegida) {
+    return fail(c, 'Órdenes', 'Ingresá una fecha válida.', '/operativa');
+  }
+
   const clienteRows = await db
     .select({ id: users.id, active: users.active })
     .from(users)
@@ -928,6 +939,7 @@ operativaRoutes.post('/operativa/ordenes', async (c) => {
       couponId: null,
       paymentMethod: pago,
       notes: notas || null,
+      ...(fechaElegida ? { createdAt: fechaElegida } : {}),
     });
     await insertOrderItems(db, order.id, lines);
   } catch (err) {
@@ -935,7 +947,11 @@ operativaRoutes.post('/operativa/ordenes', async (c) => {
     throw err;
   }
 
-  return c.redirect('/operativa?aviso=nueva');
+  return c.redirect(
+    fechaElegida
+      ? `/operativa?aviso=nueva&fecha=${dateInput(fechaElegida)}`
+      : '/operativa?aviso=nueva',
+  );
 });
 
 

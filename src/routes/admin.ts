@@ -176,6 +176,18 @@ function fmtFecha(d: Date): string {
   return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+/** Inicio del día (00:00 UTC) para una fecha AAAA-MM-DD, o null si es inválida. */
+function dayStartUtc(raw: string): Date | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw);
+  if (!m) return null;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const da = Number(m[3]);
+  if (mo < 1 || mo > 12 || da < 1 || da > 31) return null;
+  const d = new Date(Date.UTC(y, mo - 1, da));
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
 function formatArs(cents: number): string {
   return new Intl.NumberFormat('es-AR', {
     style: 'currency',
@@ -1649,6 +1661,8 @@ adminRoutes.get('/admin/ordenes/nueva', async (c) => {
             <option value="efectivo">Efectivo</option>
             <option value="mercadopago">Mercado Pago</option>
           </select>
+          <label for="fecha-orden">Fecha</label>
+          <input id="fecha-orden" name="fecha" type="date" required value="${new Date().toISOString().slice(0, 10)}">
           <label for="notas">Notas (opcional)</label>
           <textarea id="notas" name="notas" rows="2" maxlength="500"></textarea>
           <button type="submit">Creá la orden</button>
@@ -1692,6 +1706,18 @@ adminRoutes.post('/admin/ordenes/nueva', async (c) => {
       'Nueva orden',
       `<div class="card"><h1>No se creó</h1><p class="muted">Elegí un método de pago válido.</p>${volver}</div>`,
       { error: 'Elegí un método de pago válido.' },
+    );
+  }
+
+  // Fecha efectiva de la orden (opcional, para cargar días anteriores).
+  const fechaRaw = str(body.fecha);
+  const fechaElegida = fechaRaw ? dayStartUtc(fechaRaw) : null;
+  if (fechaRaw && !fechaElegida) {
+    return render(
+      c,
+      'Nueva orden',
+      `<div class="card"><h1>No se creó</h1><p class="muted">Ingresá una fecha válida.</p>${volver}</div>`,
+      { error: 'Ingresá una fecha válida.' },
     );
   }
 
@@ -1775,6 +1801,7 @@ adminRoutes.post('/admin/ordenes/nueva', async (c) => {
       couponId: null,
       paymentMethod: pago,
       notes: notas || null,
+      ...(fechaElegida ? { createdAt: fechaElegida } : {}),
     });
     await insertOrderItems(db, order.id, lines);
   } catch (err) {

@@ -180,13 +180,20 @@ export type NewOrderValues = {
   couponId: number | null;
   paymentMethod?: 'efectivo' | 'mercadopago';
   notes?: string | null;
+  /** Fecha efectiva de la orden (para carga backfill). Si no viene, se usa "ahora". */
+  createdAt?: Date;
 };
 
 export async function insertOrderWithRetry(
   db: Db,
   values: NewOrderValues,
 ): Promise<OrderRow> {
-  const { paymentMethod = 'efectivo', notes = null, ...rest } = values;
+  const {
+    paymentMethod = 'efectivo',
+    notes = null,
+    createdAt = new Date(),
+    ...rest
+  } = values;
   let created: OrderRow | undefined;
   for (let attempt = 0; attempt < 10; attempt++) {
     try {
@@ -196,7 +203,8 @@ export async function insertOrderWithRetry(
           ...rest,
           number: randomOrderNumber(),
           status: 'paid',
-          paidAt: new Date(),
+          paidAt: createdAt,
+          createdAt,
           paymentMethod,
           notes,
         })

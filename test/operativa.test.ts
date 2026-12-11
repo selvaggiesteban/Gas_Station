@@ -189,6 +189,99 @@ describe('operativa', () => {
     expect(invalida.status).toBe(422);
   });
 
+  it('gestor: la orden nueva se guarda con la fecha elegida y el redirect conserva el filtro', async () => {
+    const gestor = await registerAs(
+      'Gestor Ordenes Fecha',
+      uniqueEmail('gestor-ordenes-fecha'),
+      'store_manager',
+    );
+    const clienteEmail = uniqueEmail('cliente-ordenes-fecha');
+    await register('Cliente Ordenes Fecha', clienteEmail);
+    const clienteRow = await env.DB.prepare(
+      'select id from users where email = ?',
+    )
+      .bind(clienteEmail)
+      .first<{ id: number }>();
+
+    const slug = `producto-fecha-${Date.now()}`;
+    const prod = await env.DB.prepare(
+      "insert into products (name, slug, description, price_cents, stock) values (?, ?, '', 500000, 10)",
+    )
+      .bind(`Producto Fecha ${Date.now()}`, slug)
+      .run();
+    const productId = Number(prod.meta.last_row_id);
+
+    // 1. Con fecha elegida: se guarda con ese día y el redirect la conserva
+    const creada = await post(
+      '/operativa/ordenes',
+      {
+        tienda: '1',
+        userId: String(clienteRow!.id),
+        turno: 'morning',
+        pago: 'efectivo',
+        fecha: '2026-12-01',
+        [`qty_${productId}`]: '1',
+      },
+      gestor,
+    );
+    expect(creada.status).toBe(302);
+    expect(creada.headers.get('location')).toBe(
+      '/operativa?aviso=nueva&fecha=2026-12-01',
+    );
+
+    const row = await env.DB.prepare(
+      'select number, created_at, paid_at from orders order by id desc limit 1',
+    ).first<{ number: string; created_at: number; paid_at: number }>();
+    // 00:00 UTC del 1/12: mismo criterio que los filtros y que reportDate
+    expect(row!.created_at).toBe(Date.UTC(2026, 11, 1));
+    expect(row!.paid_at).toBe(row!.created_at);
+
+    // 2. Aparece bajo el filtro de ese día y no bajo el siguiente
+    const eseDia = await get('/operativa?fecha=2026-12-01', gestor);
+    expect(eseDia.status).toBe(200);
+    expect(await eseDia.text()).toContain(row!.number);
+    const otroDia = await get('/operativa?fecha=2026-12-02', gestor);
+    expect(otroDia.status).toBe(200);
+    expect(await otroDia.text()).not.toContain(row!.number);
+
+    // 3. Sin fecha: se crea con la fecha actual (comportamiento previo)
+    const sinFecha = await post(
+      '/operativa/ordenes',
+      {
+        tienda: '1',
+        userId: String(clienteRow!.id),
+        turno: 'evening',
+        pago: 'efectivo',
+        [`qty_${productId}`]: '1',
+      },
+      gestor,
+    );
+    expect(sinFecha.status).toBe(302);
+    expect(sinFecha.headers.get('location')).toBe('/operativa?aviso=nueva');
+    const hoy = await env.DB.prepare(
+      'select created_at from orders order by id desc limit 1',
+    ).first<{ created_at: number }>();
+    expect(Math.abs(hoy!.created_at - Date.now())).toBeLessThan(60_000);
+
+    // 4. Fecha inválida → 422 y no crea la orden
+    const antes = await count('orders');
+    const invalida = await post(
+      '/operativa/ordenes',
+      {
+        tienda: '1',
+        userId: String(clienteRow!.id),
+        turno: 'morning',
+        pago: 'efectivo',
+        fecha: '2026-13-45',
+        [`qty_${productId}`]: '1',
+      },
+      gestor,
+    );
+    expect(invalida.status).toBe(422);
+    expect(await invalida.text()).toContain('fecha válida');
+    expect(await count('orders')).toBe(antes);
+  });
+
   it('caja: crear, listar y cerrar con diferencia calculada en el servidor', async () => {
     const cookie = await registerAs(
       'Caja Admin',

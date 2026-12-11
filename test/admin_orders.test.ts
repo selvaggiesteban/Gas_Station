@@ -654,4 +654,50 @@ describe('admin órdenes', () => {
     const detalle = await get(`/admin/ordenes/${nuevaId}`, esc.adminCookie);
     expect(await detalle.text()).toContain('Pago: Efectivo');
   });
+
+  it('la orden manual acepta una fecha elegida y la guarda', async () => {
+    const esc = await crearEscenario({ stock: 10 });
+
+    const creada = await post(
+      '/admin/ordenes/nueva',
+      {
+        userId: String(esc.clienteId),
+        pago: 'efectivo',
+        fecha: '2026-12-01',
+        [`qty_${esc.productId}`]: '1',
+      },
+      esc.adminCookie,
+    );
+    expect(creada.status).toBe(302);
+    const loc = creada.headers.get('location') ?? '';
+    expect(loc).toMatch(/^\/admin\/ordenes\/\d+\?aviso=nueva$/);
+    const nuevaId = Number(/ordenes\/(\d+)/.exec(loc)![1]);
+
+    const row = await env.DB.prepare(
+      'select created_at from orders where id = ?',
+    )
+      .bind(nuevaId)
+      .first<{ created_at: number }>();
+    // 00:00 UTC del 1/12 (mismo criterio que los filtros de fecha)
+    expect(row!.created_at).toBe(Date.UTC(2026, 11, 1));
+
+    // Fecha inválida → 422 y no crea la orden
+    const antes = await env.DB.prepare('select count(*) as n from orders')
+      .first<{ n: number }>();
+    const invalida = await post(
+      '/admin/ordenes/nueva',
+      {
+        userId: String(esc.clienteId),
+        pago: 'efectivo',
+        fecha: '01/12/2026',
+        [`qty_${esc.productId}`]: '1',
+      },
+      esc.adminCookie,
+    );
+    expect(invalida.status).toBe(422);
+    expect(await invalida.text()).toContain('fecha válida');
+    const despues = await env.DB.prepare('select count(*) as n from orders')
+      .first<{ n: number }>();
+    expect(despues!.n).toBe(antes!.n);
+  });
 });

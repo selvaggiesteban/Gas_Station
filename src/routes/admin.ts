@@ -258,15 +258,11 @@ adminRoutes.use('/admin*', adminRateLimit);
 
 adminRoutes.get('/admin', async (c) => {
   const db = dbOf(c);
-  const [usersTotal, usersActive, storesActive, ordersPending, challengesActive] =
+  const [usersTotal, usersActive, storesActive, challengesActive] =
     await Promise.all([
       db.select({ n: count() }).from(users),
       db.select({ n: count() }).from(users).where(eq(users.active, true)),
       db.select({ n: count() }).from(stores).where(eq(stores.active, true)),
-      db
-        .select({ n: count() })
-        .from(orders)
-        .where(eq(orders.status, 'pending')),
       db
         .select({ n: count() })
         .from(weeklyChallenges)
@@ -285,7 +281,6 @@ adminRoutes.get('/admin', async (c) => {
         <div class="row">
           <span class="pill">${usersTotal[0]?.n ?? 0} usuarios (${usersActive[0]?.n ?? 0} activos)</span>
           <span class="pill">${storesActive[0]?.n ?? 0} tiendas activas</span>
-          <span class="pill">${ordersPending[0]?.n ?? 0} órdenes pendientes</span>
           <span class="pill">${challengesActive[0]?.n ?? 0} desafíos activos</span>
         </div>
       </div>
@@ -1435,7 +1430,7 @@ function ordenAvisoDe(c: Context<AppEnv>): string | undefined {
     return 'Orden aprobada. Si correspondía, se acreditaron los puntos.';
   }
   if (v === 'rechazada') return 'Orden rechazada y stock devuelto.';
-  if (v === 'nueva') return 'Orden creada como pendiente. El gestor la aprueba.';
+  if (v === 'nueva') return 'Orden creada y registrada como pagada.';
   if (v === 'ok') return 'Cambios guardados.';
   return undefined;
 }
@@ -1642,7 +1637,7 @@ adminRoutes.get('/admin/ordenes/nueva', async (c) => {
       { title: 'Nueva orden', brand: brandOf(c), user: c.get('user') },
       `<div class="card">
         <h1>Nueva orden</h1>
-        <p class="muted">Cargá una orden a mano. Queda <strong>pendiente</strong> y el gestor la aprueba.</p>
+        <p class="muted">Cargá una orden a mano. Se registra <strong>pagada</strong> al instante.</p>
         <form id="orden-nueva-form" method="post" action="/admin/ordenes/nueva">
           <label for="userId">Cliente</label>
           <select id="userId" name="userId" required>

@@ -187,6 +187,7 @@ export async function insertOrderWithRetry(
   values: NewOrderValues,
 ): Promise<OrderRow> {
   const { paymentMethod = 'efectivo', notes = null, ...rest } = values;
+  let created: OrderRow | undefined;
   for (let attempt = 0; attempt < 10; attempt++) {
     try {
       const rows = await db
@@ -194,17 +195,24 @@ export async function insertOrderWithRetry(
         .values({
           ...rest,
           number: randomOrderNumber(),
-          status: 'pending',
+          status: 'paid',
+          paidAt: new Date(),
           paymentMethod,
           notes,
         })
         .returning();
-      return rows[0]!;
+      created = rows[0]!;
+      break;
     } catch {
       // número duplicado: reintentar con otro
     }
   }
-  throw new Error('No se pudo generar un número de orden único.');
+  if (!created) {
+    throw new Error('No se pudo generar un número de orden único.');
+  }
+  // Sin aprobación: los puntos se acreditan al crear la orden.
+  await awardOrderPoints(db, created);
+  return created;
 }
 
 export async function insertOrderItems(

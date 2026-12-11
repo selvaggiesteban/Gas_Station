@@ -517,7 +517,7 @@ describe('admin órdenes', () => {
     expect(tienda.status).toBe(403);
   });
 
-  it('el playero crea una orden a mano: queda pendiente con stock descontado', async () => {
+  it('el playero crea una orden a mano: queda pagada con stock descontado', async () => {
     const esc = await crearEscenario({ stock: 10 });
 
     const formulario = await get('/admin/ordenes/nueva', esc.gestorCookie);
@@ -546,14 +546,14 @@ describe('admin órdenes', () => {
 
     const nuevaId = Number(/ordenes\/(\d+)/.exec(loc)![1]);
     const row = await orderRow(nuevaId);
-    expect(row.status).toBe('pending');
+    expect(row.status).toBe('paid');
     expect(row.notes).toBe('Venta en el mostrador');
     expect(await productStock(esc.productId)).toBe((stockAntes ?? 10) - 3);
 
     const detalle = await get(`/admin/ordenes/${nuevaId}?aviso=nueva`, esc.gestorCookie);
     const htmlDetalle = await detalle.text();
     expect(htmlDetalle).toContain('Aceite 20W50');
-    expect(htmlDetalle).toContain('El gestor la aprueba');
+    expect(htmlDetalle).toContain('Pago registrado');
     expect(htmlDetalle).not.toContain('El admin la aprueba');
 
     const gestorRow = await env.DB.prepare(
@@ -649,7 +649,7 @@ describe('admin órdenes', () => {
       .bind(nuevaId)
       .first<{ payment_method: string; status: string }>();
     expect(row?.payment_method).toBe('efectivo');
-    expect(row?.status).toBe('pending');
+    expect(row?.status).toBe('paid');
 
     const detalle = await get(`/admin/ordenes/${nuevaId}`, esc.adminCookie);
     expect(await detalle.text()).toContain('Pago: Efectivo');

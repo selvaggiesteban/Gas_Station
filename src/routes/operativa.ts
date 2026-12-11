@@ -656,7 +656,7 @@ operativaRoutes.get('/operativa', async (c) => {
       <!-- Formulario nueva orden (colapsable) -->
       <div id="orden-nueva" class="card" style="display:none;margin-top:1rem">
         <h3>Nueva orden</h3>
-        <p class="muted">Cargá una orden a mano. Queda <strong>pendiente</strong> y el admin la aprueba.</p>
+        <p class="muted">Cargá una orden a mano. Se registra <strong>pagada</strong> al instante.</p>
         <form id="orden-nueva-form" method="post" action="/operativa/ordenes">
           <input type="hidden" name="tienda" value="${storeId}">
           <div class="grid" style="gap:0.75rem">

@@ -158,7 +158,7 @@ describe('shop', () => {
     expect(cartHtml).toContain('Subtotal');
   });
 
-  it('checkout con comprobante crea orden pendiente, sube archivo a R2 y baja stock', async () => {
+  it('checkout con comprobante crea orden pagada, sube archivo a R2 y baja stock', async () => {
     const cookie = await register('Bruno Checkout', 'bruno.checkout@test.com');
     const productId = await insertProduct({
       name: 'Filtro de Aceite',
@@ -184,7 +184,7 @@ describe('shop', () => {
       store_id: number;
     }>();
     expect(order).toBeTruthy();
-    expect(order!.status).toBe('pending');
+    expect(order!.status).toBe('paid');
     expect(order!.payment_method).toBe('efectivo');
     expect(order!.subtotal_cents).toBe(1600000);
     expect(order!.total_cents).toBe(1600000);
@@ -250,7 +250,7 @@ describe('shop', () => {
     const order = await env.DB.prepare(
       'select status, proof_key from orders order by id desc limit 1',
     ).first<{ status: string; proof_key: string | null }>();
-    expect(order!.status).toBe('pending');
+    expect(order!.status).toBe('paid');
     expect(order!.proof_key).toBeNull();
   });
 
@@ -337,7 +337,7 @@ describe('shop', () => {
       'select user_id, status from orders order by id desc limit 1',
     ).first<{ user_id: number; status: string }>();
     expect(order!.user_id).toBe(cuenta!.id);
-    expect(order!.status).toBe('pending');
+    expect(order!.status).toBe('paid');
 
     const stock = await env.DB.prepare('select stock from products where id = ?')
       .bind(productId)
@@ -347,7 +347,7 @@ describe('shop', () => {
     // Con la sesión devuelta puede ver "Mis órdenes".
     const ordenes = await get('/ordenes', sesion!);
     expect(ordenes.status).toBe(200);
-    expect(await ordenes.text()).toContain('Pendiente');
+    expect(await ordenes.text()).toContain('Pagado');
   });
 
   it('checkout de invitado con email repetido no crea cuenta ni orden', async () => {
@@ -428,7 +428,7 @@ describe('shop', () => {
       ).first<{ payment_method: string; status: string }>();
       expect(order).toBeTruthy();
       expect(order!.payment_method).toBe('efectivo');
-      expect(order!.status).toBe('pending');
+      expect(order!.status).toBe('paid');
     });
 
     it('POST /checkout sin metodo o con metodo inválido responde el error y no crea la orden', async () => {

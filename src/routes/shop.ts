@@ -375,7 +375,7 @@ function checkoutPage(
             <button type="submit" name="metodo" value="mercadopago">Confirmá con Mercado Pago</button>
           </div>
         </form>
-        <p class="muted">Pagás en efectivo o con Mercado Pago. Vamos a revisar el pago y a confirmar tu pedido.</p>
+        <p class="muted">Pagás en efectivo o con Mercado Pago. Tu pedido queda confirmado al instante.</p>
       </div>`,
     ) + swRegistrationScript(),
     opts.error ? 422 : 200,
@@ -565,7 +565,7 @@ shopRoutes.get('/ordenes', requireAuth(), async (c) => {
   const aviso = c.req.query('aviso');
   const notice =
     aviso === 'comprobante'
-      ? 'Recibimos tu pedido y el comprobante. Vamos a revisar el pago y te confirmamos la compra.'
+      ? 'Recibimos tu pedido y el comprobante. Tu pedido ya está confirmado.'
       : null;
 
   const list = rows

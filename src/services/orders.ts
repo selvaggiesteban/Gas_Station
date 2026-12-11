@@ -1,6 +1,7 @@
 import { and, asc, eq, inArray, sql } from 'drizzle-orm';
 import type { Db } from '../db';
 import {
+  SHIFT_VALUES,
   coupons,
   orderItems,
   orders,
@@ -180,6 +181,8 @@ export type NewOrderValues = {
   couponId: number | null;
   paymentMethod?: 'efectivo' | 'mercadopago';
   notes?: string | null;
+  /** Turno de la orden (para que la rendición lo sume). Sin turno = NULL. */
+  shift?: (typeof SHIFT_VALUES)[number] | null;
   /** Fecha efectiva de la orden (para carga backfill). Si no viene, se usa "ahora". */
   createdAt?: Date;
 };
@@ -191,6 +194,7 @@ export async function insertOrderWithRetry(
   const {
     paymentMethod = 'efectivo',
     notes = null,
+    shift = null,
     createdAt = new Date(),
     ...rest
   } = values;
@@ -205,6 +209,7 @@ export async function insertOrderWithRetry(
           status: 'paid',
           paidAt: createdAt,
           createdAt,
+          shift,
           paymentMethod,
           notes,
         })

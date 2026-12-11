@@ -230,11 +230,13 @@ describe('operativa', () => {
     );
 
     const row = await env.DB.prepare(
-      'select number, created_at, paid_at from orders order by id desc limit 1',
-    ).first<{ number: string; created_at: number; paid_at: number }>();
+      'select number, created_at, paid_at, shift from orders order by id desc limit 1',
+    ).first<{ number: string; created_at: number; paid_at: number; shift: string }>();
     // 00:00 UTC del 1/12: mismo criterio que los filtros y que reportDate
     expect(row!.created_at).toBe(Date.UTC(2026, 11, 1));
     expect(row!.paid_at).toBe(row!.created_at);
+    // El turno elegido en el form se guarda (lo usa la rendición)
+    expect(row!.shift).toBe('morning');
 
     // 2. Aparece bajo el filtro de ese día y no bajo el siguiente
     const eseDia = await get('/operativa?fecha=2026-12-01', gestor);
@@ -259,9 +261,10 @@ describe('operativa', () => {
     expect(sinFecha.status).toBe(302);
     expect(sinFecha.headers.get('location')).toBe('/operativa?aviso=nueva');
     const hoy = await env.DB.prepare(
-      'select created_at from orders order by id desc limit 1',
-    ).first<{ created_at: number }>();
+      'select created_at, shift from orders order by id desc limit 1',
+    ).first<{ created_at: number; shift: string }>();
     expect(Math.abs(hoy!.created_at - Date.now())).toBeLessThan(60_000);
+    expect(hoy!.shift).toBe('evening');
 
     // 4. Fecha inválida → 422 y no crea la orden
     const antes = await count('orders');
@@ -1008,9 +1011,12 @@ describe('operativa', () => {
     const creada = await post(
       '/operativa/rendicion',
       {
+        fecha: '2026-11-05',
         turno: 'morning',
         puente_entrante: '1000.5',
         puente_saliente: '900.25',
+        // Estos inputs manuales ya NO se usan: los rubros los calcula el
+        // servidor con las órdenes del turno (plan 11/12).
         lubricantes_sales: '10000',
         varios_qty: '2',
         varios_price: '800',
@@ -1069,11 +1075,11 @@ describe('operativa', () => {
     // price_cents: 0 si no hay producto GNC en la BD de test
     expect(row!.price_cents).toBeGreaterThanOrEqual(0);
     expect(row!.gnc_sales_cents).toBe(row!.gnc_qty * row!.price_cents);
-    expect(row!.lubricantes_sales_cents).toBe(1000000);
-    expect(row!.varios_sales_cents).toBe(2 * 80000);
-    expect(row!.total_sales_cents).toBe(
-      row!.gnc_qty * row!.price_cents + 1000000 + 2 * 80000,
-    );
+    // Lubricantes/Varios salen SOLO de las órdenes del turno: este turno no
+    // tiene órdenes, así que quedan en 0 (el input manual se ignora).
+    expect(row!.lubricantes_sales_cents).toBe(0);
+    expect(row!.varios_sales_cents).toBe(0);
+    expect(row!.total_sales_cents).toBe(row!.gnc_qty * row!.price_cents);
     // sobres sin hora (columnas dropeadas en migración 0013)
     expect(row!.sobre_1_hora).toBeUndefined();
     expect(row!.sobre_1_importe_cents).toBe(500000);
@@ -1097,9 +1103,10 @@ describe('operativa', () => {
     expect(html).not.toContain('Fondo de cambio transferido');
     expect(html).not.toContain('Vales de empleados');
     expect(html).toContain('observación del turno');
-    // Sin producto GNC: gnc_sales = 0, total = lubricantes 1000000 + varios 160000 = 1160000 cents = 11600.00 ARS
-    // formatArs divide por 100, así que pasamos 11600
-    expect(html).toContain(
+    // Sin órdenes ni producto GNC: total = $0,00 (antes sumaba los inputs
+    // manuales de lubricantes/varios).
+    expect(row!.total_sales_cents).toBe(0);
+    expect(html).not.toContain(
       new Intl.NumberFormat('es-AR', {
         style: 'currency',
         currency: 'ARS',
@@ -1113,6 +1120,129 @@ describe('operativa', () => {
     expect(htmlListado).toContain('Ensobrado');
     expect(htmlListado).toContain('Puente entr.');
     expect(htmlListado).toContain(formatArs(850000));
+  });
+
+  it('rendición: unifica las órdenes del turno en el total de ventas', async () => {
+    const cookie = await registerAs(
+      'Rendicion Unifica Ordenes',
+      uniqueEmail('rendicion-unifica'),
+      'store_manager',
+    );
+    const clienteEmail = uniqueEmail('cliente-unifica');
+    await register('Cliente Unifica', clienteEmail);
+    const clienteRow = await env.DB.prepare(
+      'select id from users where email = ?',
+    )
+      .bind(clienteEmail)
+      .first<{ id: number }>();
+
+    const ts = Date.now();
+    const prodLub = await env.DB.prepare(
+      "insert into products (name, slug, description, price_cents, stock, category) values (?, ?, '', 1000000, 50, 'lubricantes')",
+    )
+      .bind(`Aceite Unifica ${ts}`, `aceite-unifica-${ts}`)
+      .run();
+    const pidLub = Number(prodLub.meta.last_row_id);
+    const prodVar = await env.DB.prepare(
+      "insert into products (name, slug, description, price_cents, stock, category) values (?, ?, '', 500000, 50, 'varios')",
+    )
+      .bind(`Vario Unifica ${ts}`, `vario-unifica-${ts}`)
+      .run();
+    const pidVar = Number(prodVar.meta.last_row_id);
+
+    // Orden del turno TARDE del 5/12: 2 lubricantes ($20.000) + 1 varios ($5.000)
+    const o1 = await post(
+      '/operativa/ordenes',
+      {
+        tienda: '1',
+        userId: String(clienteRow!.id),
+        turno: 'evening',
+        pago: 'efectivo',
+        fecha: '2026-12-05',
+        [`qty_${pidLub}`]: '2',
+        [`qty_${pidVar}`]: '1',
+      },
+      cookie,
+    );
+    expect(o1.status).toBe(302);
+
+    // Mismo día pero turno MAÑANA: no debe contar en la rendición de la tarde
+    const o2 = await post(
+      '/operativa/ordenes',
+      {
+        tienda: '1',
+        userId: String(clienteRow!.id),
+        turno: 'morning',
+        pago: 'efectivo',
+        fecha: '2026-12-05',
+        [`qty_${pidLub}`]: '1',
+      },
+      cookie,
+    );
+    expect(o2.status).toBe(302);
+
+    // Turno TARDE pero otro día: tampoco cuenta
+    const o3 = await post(
+      '/operativa/ordenes',
+      {
+        tienda: '1',
+        userId: String(clienteRow!.id),
+        turno: 'evening',
+        pago: 'efectivo',
+        fecha: '2026-12-06',
+        [`qty_${pidLub}`]: '3',
+      },
+      cookie,
+    );
+    expect(o3.status).toBe(302);
+
+    // Rendición del 5/12 turno tarde
+    const creada = await post(
+      '/operativa/rendicion',
+      {
+        fecha: '2026-12-05',
+        turno: 'evening',
+        puente_entrante: '100',
+        puente_saliente: '150',
+        r0_apertura: '100',
+        r0_cierre: '150',
+      },
+      cookie,
+    );
+    expect(creada.status).toBe(302);
+    const id = Number(
+      /rendicion\/(\d+)/.exec(creada.headers.get('location') ?? '')?.[1],
+    );
+    expect(id).toBeGreaterThan(0);
+
+    const row = await env.DB.prepare(
+      'select lubricantes_sales_cents, varios_sales_cents, gnc_sales_cents, total_sales_cents from shift_reports where id = ?',
+    )
+      .bind(id)
+      .first<{
+        lubricantes_sales_cents: number;
+        varios_sales_cents: number;
+        gnc_sales_cents: number;
+        total_sales_cents: number;
+      }>();
+    // Solo la orden de la tarde: 2 × $10.000 = 2.000.000 cents
+    expect(row!.lubricantes_sales_cents).toBe(2000000);
+    // 1 × $5.000 = 500.000 cents
+    expect(row!.varios_sales_cents).toBe(500000);
+    // Total unificado = GNC + órdenes del turno
+    expect(row!.total_sales_cents).toBe(
+      row!.gnc_sales_cents + 2000000 + 500000,
+    );
+
+    // El form de /operativa muestra la sección y el mapa de órdenes
+    // (Lubricantes/Varios se rellenan solos al elegir fecha y turno)
+    const pagina = await get('/operativa?fecha=2026-12-05', cookie);
+    expect(pagina.status).toBe(200);
+    const htmlPagina = await pagina.text();
+    expect(htmlPagina).toContain('Ventas del turno');
+    expect(htmlPagina).toContain('"2026-12-05|evening"');
+    expect(htmlPagina).toContain('"lub":2000000');
+    expect(htmlPagina).toContain('"var":500000');
   });
 
   it('resumen diario: solo admin lo ve y puede guardar observaciones', async () => {

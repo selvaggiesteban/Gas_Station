@@ -13,6 +13,7 @@ import {
   GOAL_TYPE_VALUES,
   ORDER_STATUS_VALUES,
   ROLE_VALUES,
+  SHIFT_VALUES,
   announcements,
   auditLogs,
   cashDays,
@@ -186,6 +187,18 @@ function dayStartUtc(raw: string): Date | null {
   if (mo < 1 || mo > 12 || da < 1 || da > 31) return null;
   const d = new Date(Date.UTC(y, mo - 1, da));
   return Number.isNaN(d.getTime()) ? null : d;
+}
+
+function isShift(v: string): v is (typeof SHIFT_VALUES)[number] {
+  return (SHIFT_VALUES as readonly string[]).includes(v);
+}
+
+/** Turno actual según la hora (mismo criterio que la rendición). */
+function currentShiftNow(): (typeof SHIFT_VALUES)[number] {
+  const hour = new Date().getHours();
+  if (hour >= 6 && hour < 14) return 'morning';
+  if (hour >= 14 && hour < 22) return 'evening';
+  return 'night';
 }
 
 function formatArs(cents: number): string {
@@ -1644,6 +1657,8 @@ adminRoutes.get('/admin/ordenes/nueva', async (c) => {
     )
     .join('');
 
+  const cs = currentShiftNow();
+
   return c.html(
     page(
       { title: 'Nueva orden', brand: brandOf(c), user: c.get('user') },
@@ -1660,6 +1675,12 @@ adminRoutes.get('/admin/ordenes/nueva', async (c) => {
           <select id="pago" name="pago" required>
             <option value="efectivo">Efectivo</option>
             <option value="mercadopago">Mercado Pago</option>
+          </select>
+          <label for="turno">Turno</label>
+          <select id="turno" name="turno" required>
+            <option value="morning"${cs === 'morning' ? ' selected' : ''}>Mañana (06:00–14:00)</option>
+            <option value="evening"${cs === 'evening' ? ' selected' : ''}>Tarde (14:00–22:00)</option>
+            <option value="night"${cs === 'night' ? ' selected' : ''}>Noche (22:00–06:00)</option>
           </select>
           <label for="fecha-orden">Fecha</label>
           <input id="fecha-orden" name="fecha" type="date" required value="${new Date().toISOString().slice(0, 10)}">
@@ -1718,6 +1739,19 @@ adminRoutes.post('/admin/ordenes/nueva', async (c) => {
       'Nueva orden',
       `<div class="card"><h1>No se creó</h1><p class="muted">Ingresá una fecha válida.</p>${volver}</div>`,
       { error: 'Ingresá una fecha válida.' },
+    );
+  }
+
+  // Turno de la orden (lo usa la rendición para unificar el total del
+  // turno). Si no viene, se toma el turno actual.
+  const turnoRaw = str(body.turno);
+  const turno = turnoRaw || currentShiftNow();
+  if (!isShift(turno)) {
+    return render(
+      c,
+      'Nueva orden',
+      `<div class="card"><h1>No se creó</h1><p class="muted">Elegí un turno válido.</p>${volver}</div>`,
+      { error: 'Elegí un turno válido.' },
     );
   }
 
@@ -1801,6 +1835,7 @@ adminRoutes.post('/admin/ordenes/nueva', async (c) => {
       couponId: null,
       paymentMethod: pago,
       notes: notas || null,
+      shift: turno,
       ...(fechaElegida ? { createdAt: fechaElegida } : {}),
     });
     await insertOrderItems(db, order.id, lines);

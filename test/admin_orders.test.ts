@@ -664,6 +664,7 @@ describe('admin órdenes', () => {
         userId: String(esc.clienteId),
         pago: 'efectivo',
         fecha: '2026-12-01',
+        turno: 'evening',
         [`qty_${esc.productId}`]: '1',
       },
       esc.adminCookie,
@@ -674,12 +675,14 @@ describe('admin órdenes', () => {
     const nuevaId = Number(/ordenes\/(\d+)/.exec(loc)![1]);
 
     const row = await env.DB.prepare(
-      'select created_at from orders where id = ?',
+      'select created_at, shift from orders where id = ?',
     )
       .bind(nuevaId)
-      .first<{ created_at: number }>();
+      .first<{ created_at: number; shift: string }>();
     // 00:00 UTC del 1/12 (mismo criterio que los filtros de fecha)
     expect(row!.created_at).toBe(Date.UTC(2026, 11, 1));
+    // El turno elegido se guarda (lo usa la rendición para unificar el total)
+    expect(row!.shift).toBe('evening');
 
     // Fecha inválida → 422 y no crea la orden
     const antes = await env.DB.prepare('select count(*) as n from orders')

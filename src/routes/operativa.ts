@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import type { Context, Next } from 'hono';
-import { and, asc, desc, eq, gte, like, lt, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, isNotNull, like, lt, or, sql } from 'drizzle-orm';
 import type { AppEnv } from '../env';
 import type { SessionUser } from '../lib/session';
 import { dbOf, brandOf, requireAuth, requireRole } from '../middleware/auth';
@@ -13,6 +13,7 @@ import {
   cashLines,
   dailyActivities,
   dailyActivitySummary,
+  orderItems,
   orders,
   products,
   raffleCoupons,
@@ -298,6 +299,68 @@ function shiftOptions(selected?: string): string {
     (s) =>
       `<option value="${s}"${s === selected ? ' selected' : ''}>${SHIFT_LABELS[s]}</option>`,
   ).join('');
+}
+
+type RubrosOrdenes = { lub: number; var: number };
+
+// Clave "AAAA-MM-DD|turno" para agrupar las ventas de órdenes.
+function claveTurno(fecha: Date, turno: Shift): string {
+  return `${dateInput(fecha)}|${turno}`;
+}
+
+// Lubricantes = órdenes con categoría "lubricantes"; Varios = el resto.
+// G.N.C se excluye: esa venta ya entra en la rendición por las lecturas
+// de mangueras (evita doble conteo).
+function sumarRubroOrden(
+  categoria: string,
+  total: number,
+  rubros: RubrosOrdenes,
+): void {
+  if (categoria === 'lubricantes') rubros.lub += total;
+  else if (categoria !== 'g.n.c' && categoria !== 'gnc') rubros.var += total;
+}
+
+// Ventas de las órdenes pagadas de la tienda, agrupadas por día y turno.
+// La rendición unifica GNC + órdenes: los rubros Lubricantes/Varios se
+// calculan SOLO en el servidor con esto (los inputs son de solo lectura).
+async function ventasOrdenesPorTurno(
+  db: Db,
+  storeId: number,
+): Promise<Map<string, RubrosOrdenes>> {
+  const rows = await db
+    .select({
+      dia: sql<string>`date(${orders.createdAt} / 1000, 'unixepoch')`,
+      turno: orders.shift,
+      categoria: sql<string>`coalesce(lower(${products.category}), '')`,
+      total: sql<number>`coalesce(sum(${orderItems.qty} * ${orderItems.unitPriceCents}), 0)`,
+    })
+    .from(orderItems)
+    .innerJoin(orders, eq(orderItems.orderId, orders.id))
+    .leftJoin(products, eq(orderItems.productId, products.id))
+    .where(
+      and(
+        eq(orders.storeId, storeId),
+        eq(orders.status, 'paid'),
+        isNotNull(orders.shift),
+      ),
+    )
+    .groupBy(
+      sql`date(${orders.createdAt} / 1000, 'unixepoch')`,
+      orders.shift,
+      sql`coalesce(lower(${products.category}), '')`,
+    );
+  const map = new Map<string, RubrosOrdenes>();
+  for (const r of rows) {
+    if (!r.turno) continue;
+    const key = `${r.dia}|${r.turno}`;
+    let slot = map.get(key);
+    if (!slot) {
+      slot = { lub: 0, var: 0 };
+      map.set(key, slot);
+    }
+    sumarRubroOrden(r.categoria, r.total, slot);
+  }
+  return map;
 }
 
 // Precio único de GNC: se toma del producto GNC de la tienda (tabla products).
@@ -612,6 +675,15 @@ operativaRoutes.get('/operativa', async (c) => {
   else if (hour >= 14 && hour < 22) currentShift = 'evening';
   else currentShift = 'night';
 
+  // Ventas de órdenes por día+turno: se muestran en el form de rendición
+  // y el POST las recalcula al guardar (unificación GNC + órdenes).
+  const fechaOrdenes = fechaQ || hoy;
+  const ordenesPorTurno = await ventasOrdenesPorTurno(db, storeId);
+  const ventasOrdenes =
+    ordenesPorTurno.get(
+      claveTurno(dayStart(fechaOrdenes) ?? utcToday(), currentShift),
+    ) ?? { lub: 0, var: 0 };
+
   const gncProduct = await findGncProduct(db);
   const gncPriceInfo = gncProduct
     ? `<p class="muted" style="margin:0 0 0.35rem">Precio GNC (desde Tienda): <strong>${formatArs(gncProduct.priceCents)}</strong> /m³</p>
@@ -812,6 +884,22 @@ operativaRoutes.get('/operativa', async (c) => {
           </div>
 
           ${gncPriceInfo}
+          <h4 style="margin-top:1.25rem">Ventas del turno</h4>
+          <p class="muted">Lubricantes y Varios salen solos de las órdenes de este turno. El total unifica GNC + órdenes.</p>
+          <div class="grid" style="gap:0.75rem">
+            <div>
+              <label for="lubricantes_sales">Lubricantes - Importe total (pesos)</label>
+              <input id="lubricantes_sales" name="lubricantes_sales" type="number" step="0.01" min="0" value="${(ventasOrdenes.lub / 100).toFixed(2)}" readonly style="background:#f4f4f5">
+            </div>
+            <div>
+              <label for="varios_sales">Varios - Importe (pesos)</label>
+              <input id="varios_sales" name="varios_sales" type="number" step="0.01" min="0" value="${(ventasOrdenes.var / 100).toFixed(2)}" readonly style="background:#f4f4f5">
+            </div>
+            <div style="grid-column:1/-1">
+              <label for="total_sales">Total ventas del turno (pesos)</label>
+              <input id="total_sales" name="total_sales" type="number" step="0.01" min="0" value="" placeholder="0" readonly style="background:#f4f4f5;font-weight:700;font-size:1.1rem">
+            </div>
+          </div>
           <div style="margin-top:1rem">
             <button type="submit" class="btn">Guardar rendición</button>
             <button type="button" class="btn secondary" onclick="toggleForm('rendicion-nueva')">Cancelar</button>
@@ -838,6 +926,31 @@ operativaRoutes.get('/operativa', async (c) => {
       document.querySelectorAll('input[name^="sobre"][name$="_importe"]').forEach(function(el) {
         el.addEventListener('input', calcEns);
       });
+      // Ventas del turno: Lubricantes/Varios salen de las órdenes de ese
+      // día+turno (el servidor los recalcula al guardar).
+      var formR = document.getElementById('form-rendicion');
+      var ORDENES = ${JSON.stringify(Object.fromEntries(ordenesPorTurno))};
+      function calcVentas() {
+        var f = formR.querySelector('input[name="fecha"]').value;
+        var t = formR.querySelector('select[name="turno"]').value;
+        var o = ORDENES[f + '|' + t] || { lub: 0, var: 0 };
+        document.getElementById('lubricantes_sales').value = (o.lub / 100).toFixed(2);
+        document.getElementById('varios_sales').value = (o.var / 100).toFixed(2);
+        var gncEst = 0;
+        var priceCents = cents(document.getElementById('gnc_price').value);
+        for (var i = 0; i < 6; i++) {
+          var ap = parseFloat(document.getElementById('r' + i + '_apertura').value || 0);
+          var ci = parseFloat(document.getElementById('r' + i + '_cierre').value || 0);
+          if (ci > ap) gncEst += Math.round((ci - ap) * priceCents);
+        }
+        document.getElementById('total_sales').value = fmt(gncEst + o.lub + o.var);
+      }
+      formR.querySelector('input[name="fecha"]').addEventListener('change', calcVentas);
+      formR.querySelector('select[name="turno"]').addEventListener('change', calcVentas);
+      formR.querySelectorAll('input[id^="r"]').forEach(function(el) {
+        if (/_apertura$|_cierre$/.test(el.id)) el.addEventListener('input', calcVentas);
+      });
+      calcVentas();
     </script>`,
   );
 });
@@ -939,6 +1052,7 @@ operativaRoutes.post('/operativa/ordenes', async (c) => {
       couponId: null,
       paymentMethod: pago,
       notes: notas || null,
+      shift: turno,
       ...(fechaElegida ? { createdAt: fechaElegida } : {}),
     });
     await insertOrderItems(db, order.id, lines);
@@ -3421,6 +3535,11 @@ operativaRoutes.get('/operativa/rendicion/nuevo', async (c) => {
   const shiftLabel = SHIFT_LABELS[currentShift];
   // Fecha y hora de inicio/fin según turno (se calculan en servidor)
   const today = todayInput();
+  // Ventas de órdenes de este turno: solo lectura, el servidor recalcula
+  // al guardar (unificación GNC + órdenes).
+  const ordenesPorTurno = await ventasOrdenesPorTurno(db, access.storeId);
+  const ventasOrdenes =
+    ordenesPorTurno.get(claveTurno(dayStart(today) ?? utcToday(), currentShift)) ?? { lub: 0, var: 0 };
   return render(
     c,
     'Nueva rendición de turno',
@@ -3452,23 +3571,16 @@ operativaRoutes.get('/operativa/rendicion/nuevo', async (c) => {
         ${readingsFormHtml()}
         
         <h2 style="margin-top:1.25rem">Ventas del turno</h2>
+        <p class="muted">Lubricantes y Varios salen solos de las órdenes de este turno. El total unifica GNC + órdenes.</p>
         ${gncPriceInfo}
         <div class="grid">
           <div>
             <label for="lubricantes_sales">Lubricantes - Importe total (pesos)</label>
-            <input id="lubricantes_sales" name="lubricantes_sales" type="number" step="0.01" min="0" value="" placeholder="0" inputmode="decimal">
-          </div>
-          <div>
-            <label for="varios_qty">Varios - Cantidad</label>
-            <input id="varios_qty" name="varios_qty" type="number" step="1" min="0" value="" placeholder="0" inputmode="decimal">
-          </div>
-          <div>
-            <label for="varios_price">Varios - Precio unitario (pesos)</label>
-            <input id="varios_price" name="varios_price" type="number" step="0.01" min="0" value="" placeholder="0" inputmode="decimal">
+            <input id="lubricantes_sales" name="lubricantes_sales" type="number" step="0.01" min="0" value="${(ventasOrdenes.lub / 100).toFixed(2)}" readonly style="background:#f4f4f5">
           </div>
           <div>
             <label for="varios_sales">Varios - Importe (pesos)</label>
-            <input id="varios_sales" name="varios_sales" type="number" step="0.01" min="0" value="" placeholder="0" readonly style="background:#f4f4f5">
+            <input id="varios_sales" name="varios_sales" type="number" step="0.01" min="0" value="${(ventasOrdenes.var / 100).toFixed(2)}" readonly style="background:#f4f4f5">
           </div>
           <div style="grid-column:1/-1">
             <label for="total_sales">Total ventas del turno (pesos)</label>
@@ -3536,15 +3648,8 @@ operativaRoutes.get('/operativa/rendicion/nuevo', async (c) => {
         function cents(v) { return Math.round(parseFloat(v || 0) * 100); }
         function fmt(v) { return (v/100).toFixed(2); }
         function calc() {
-          // Varios
-          var var_ = 0;
-          var vq = document.getElementById('varios_qty');
-          var vp = document.getElementById('varios_price');
-          if (vq && vp) {
-            var_ = Math.round(parseFloat(vq.value || 0) * cents(vp.value));
-          }
-          document.getElementById('varios_sales').value = fmt(var_);
-          // Lubricantes
+          // Varios y Lubricantes: importes de las órdenes del turno (solo lectura)
+          var var_ = cents(document.getElementById('varios_sales').value);
           var lub = cents(document.getElementById('lubricantes_sales').value);
           // GNC: se calcula en servidor (suma volúmenes mangueras × precio)
           // Mostramos estimado en cliente para feedback
@@ -3676,30 +3781,28 @@ operativaRoutes.post('/operativa/rendicion', async (c) => {
     return fail(c, 'Rendición de turno', readings, '/operativa/rendicion/nuevo');
   }
   
-  // Ventas por rubro: el importe se calcula SIEMPRE en el servidor
-  // GNC: cantidad = suma (cierre - apertura) de las 6 mangueras
+  // Ventas por rubro: se calculan SIEMPRE en el servidor.
+  // GNC: cantidad = suma (cierre - apertura) de las 6 mangueras.
+  // Lubricantes/Varios: suma de las órdenes de este tienda+fecha+turno
+  // (plan 11/12: unificar GNC + órdenes en el total de ventas del turno).
   const gncProduct = await findGncProduct(db);
   const priceCents = gncProduct ? gncProduct.priceCents : centsOr0(body.gnc_price);
-  const lubricantesSalesCents = centsOr0(body.lubricantes_sales);
-  const variosQty = qtyFrom(body.varios_qty);
-  const variosPriceCents = centsOr0(body.varios_price);
-  if (
-    priceCents === null ||
-    lubricantesSalesCents === null ||
-    variosQty === null ||
-    variosPriceCents === null
-  ) {
+  if (priceCents === null) {
     return fail(
       c,
       'Rendición de turno',
-      'Las cantidades o precios de los rubros no son válidos.',
+      'El precio de GNC no es válido.',
       '/operativa/rendicion/nuevo',
     );
   }
   // Calcular GNC volume desde lecturas
   const gncQty = readings.reduce((sum, r) => sum + (r.closing - r.opening), 0);
   const gncSalesCents = Math.round(gncQty * priceCents);
-  const variosSalesCents = Math.round(variosQty * variosPriceCents);
+  const ordenesTurno =
+    (await ventasOrdenesPorTurno(db, access.storeId)).get(claveTurno(fecha, turno)) ??
+    { lub: 0, var: 0 };
+  const lubricantesSalesCents = ordenesTurno.lub;
+  const variosSalesCents = ordenesTurno.var;
   const totalSalesCents = gncSalesCents + lubricantesSalesCents + variosSalesCents;
   
   // Sobres: solo importe (sin hora)
@@ -3726,7 +3829,7 @@ operativaRoutes.post('/operativa/rendicion', async (c) => {
       priceCents,
       gncSalesCents,
       lubricantesSalesCents,
-      variosQty,
+      variosQty: 0,
       variosSalesCents,
       totalSalesCents,
       sobre1ImporteCents,
@@ -3904,7 +4007,12 @@ operativaRoutes.get('/operativa/rendicion/:id', async (c) => {
             <td style="${TD_NUM}">—</td>
             <td style="${TD_NUM}">${formatArs(report.lubricantesSalesCents)}</td>
           </tr>
-          ${rubroRow('Varios', report.variosQty, report.variosPriceCents, report.variosSalesCents, 'un.')}
+          <tr>
+            <td style="${TD}">Varios</td>
+            <td style="${TD_NUM}">—</td>
+            <td style="${TD_NUM}">—</td>
+            <td style="${TD_NUM}">${formatArs(report.variosSalesCents)}</td>
+          </tr>
           <tr>
             <td style="${TD}"><strong>Total ventas</strong></td>
             <td style="${TD}"></td>
@@ -4003,6 +4111,12 @@ operativaRoutes.get('/operativa/rendicion/:id/editar', requireRole('admin', 'sto
     </div>`;
   }
 
+  // Ventas de órdenes de este turno: solo lectura, el servidor recalcula
+  // al guardar (unificación GNC + órdenes).
+  const ordenesPorTurno = await ventasOrdenesPorTurno(db, report.storeId);
+  const ventasOrdenes =
+    ordenesPorTurno.get(claveTurno(report.reportDate, report.shift)) ?? { lub: 0, var: 0 };
+
   const turnLabel = SHIFT_LABELS[report.shift];
   const fechaStr = dateInput(report.reportDate);
 
@@ -4035,23 +4149,16 @@ operativaRoutes.get('/operativa/rendicion/:id/editar', requireRole('admin', 'sto
         ${readingsHtml}
         
         <h2 style="margin-top:1.25rem">Ventas del turno</h2>
+        <p class="muted">Lubricantes y Varios salen solos de las órdenes de este turno. El total unifica GNC + órdenes.</p>
         ${gncPriceInfo}
         <div class="grid">
           <div>
             <label for="lubricantes_sales">Lubricantes - Importe total (pesos)</label>
-            <input id="lubricantes_sales" name="lubricantes_sales" type="number" step="0.01" min="0" value="${(report.lubricantesSalesCents / 100).toFixed(2)}" placeholder="0" inputmode="decimal">
-          </div>
-          <div>
-            <label for="varios_qty">Varios - Cantidad</label>
-            <input id="varios_qty" name="varios_qty" type="number" step="1" min="0" value="${report.variosQty}" placeholder="0" inputmode="decimal">
-          </div>
-          <div>
-            <label for="varios_price">Varios - Precio unitario (pesos)</label>
-            <input id="varios_price" name="varios_price" type="number" step="0.01" min="0" value="${(report.variosPriceCents / 100).toFixed(2)}" placeholder="0" inputmode="decimal">
+            <input id="lubricantes_sales" name="lubricantes_sales" type="number" step="0.01" min="0" value="${(ventasOrdenes.lub / 100).toFixed(2)}" readonly style="background:#f4f4f5">
           </div>
           <div>
             <label for="varios_sales">Varios - Importe (pesos)</label>
-            <input id="varios_sales" name="varios_sales" type="number" step="0.01" min="0" value="${(report.variosSalesCents / 100).toFixed(2)}" placeholder="0" readonly style="background:#f4f4f5">
+            <input id="varios_sales" name="varios_sales" type="number" step="0.01" min="0" value="${(ventasOrdenes.var / 100).toFixed(2)}" readonly style="background:#f4f4f5">
           </div>
           <div style="grid-column:1/-1">
             <label for="total_sales">Total ventas del turno (pesos)</label>
@@ -4119,13 +4226,8 @@ operativaRoutes.get('/operativa/rendicion/:id/editar', requireRole('admin', 'sto
         function cents(v) { return Math.round(parseFloat(v || 0) * 100); }
         function fmt(v) { return (v/100).toFixed(2); }
         function calc() {
-          var var_ = 0;
-          var vq = document.getElementById('varios_qty');
-          var vp = document.getElementById('varios_price');
-          if (vq && vp) {
-            var_ = Math.round(parseFloat(vq.value || 0) * cents(vp.value));
-          }
-          document.getElementById('varios_sales').value = fmt(var_);
+          // Varios y Lubricantes: importes de las órdenes del turno (solo lectura)
+          var var_ = cents(document.getElementById('varios_sales').value);
           var lub = cents(document.getElementById('lubricantes_sales').value);
           var gncEst = 0;
           var priceCents = cents(document.getElementById('gnc_price').value);
@@ -4207,20 +4309,18 @@ operativaRoutes.post('/operativa/rendicion/:id/editar', requireRole('admin', 'st
 
   const gncProduct = await findGncProduct(db);
   const priceCents = gncProduct ? gncProduct.priceCents : centsOr0(body.gnc_price);
-  const lubricantesSalesCents = centsOr0(body.lubricantes_sales);
-  const variosQty = qtyFrom(body.varios_qty);
-  const variosPriceCents = centsOr0(body.varios_price);
-  if (
-    priceCents === null ||
-    lubricantesSalesCents === null ||
-    variosQty === null ||
-    variosPriceCents === null
-  ) {
-    return fail(c, 'Rendición de turno', 'Las cantidades o precios de los rubros no son válidos.', `/operativa/rendicion/${id}/editar`);
+  if (priceCents === null) {
+    return fail(c, 'Rendición de turno', 'El precio de GNC no es válido.', `/operativa/rendicion/${id}/editar`);
   }
   const gncQty = readings.reduce((sum, r) => sum + (r.closing - r.opening), 0);
   const gncSalesCents = Math.round(gncQty * priceCents);
-  const variosSalesCents = Math.round(variosQty * variosPriceCents);
+  // Lubricantes/Varios: suma de las órdenes de este turno, recalculada
+  // en el servidor (plan 11/12: unificación GNC + órdenes).
+  const ordenesTurno =
+    (await ventasOrdenesPorTurno(db, report.storeId)).get(claveTurno(fecha, turno)) ??
+    { lub: 0, var: 0 };
+  const lubricantesSalesCents = ordenesTurno.lub;
+  const variosSalesCents = ordenesTurno.var;
   const totalSalesCents = gncSalesCents + lubricantesSalesCents + variosSalesCents;
 
   const sobre1ImporteCents = centsFrom(body.sobre1_importe) ?? 0;
@@ -4243,7 +4343,7 @@ operativaRoutes.post('/operativa/rendicion/:id/editar', requireRole('admin', 'st
       priceCents,
       gncSalesCents,
       lubricantesSalesCents,
-      variosQty,
+      variosQty: 0,
       variosSalesCents,
       totalSalesCents,
       sobre1ImporteCents,
@@ -4424,8 +4524,8 @@ operativaRoutes.get(
       ],
       [
         cell('Varios'),
-        cell(`${formatNumPdf(r.variosQty)} un.`),
-        cell(formatArsPdf(r.variosPriceCents)),
+        cell('—'),
+        cell('—'),
         cell(formatArsPdf(r.variosSalesCents)),
       ],
       [

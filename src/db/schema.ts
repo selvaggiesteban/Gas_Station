@@ -39,6 +39,9 @@ export const PAYMENT_METHOD_VALUES = [
   'mercadopago',
 ] as const;
 
+// Definido antes de orders (que lo usa como enum de la columna shift).
+export const SHIFT_VALUES = ['morning', 'evening', 'night'] as const;
+
 export const GOAL_TYPE_VALUES = [
   'points',
   'login_days',
@@ -234,6 +237,9 @@ export const orders = sqliteTable(
     gestorId: integer('gestor_id').references(() => users.id, {
       onDelete: 'set null',
     }),
+    // Turno al que pertenece la orden (cargado por gestor/admin).
+    // NULL = orden de la tienda online (no entra en rendiciones).
+    shift: text('shift', { enum: SHIFT_VALUES }),
     status: text('status', { enum: ORDER_STATUS_VALUES })
       .notNull()
       .default('pending'),
@@ -445,8 +451,6 @@ export const userActivity = sqliteTable(
     ),
   }),
 );
-
-export const SHIFT_VALUES = ['morning', 'evening', 'night'] as const;
 
 export const CASH_STATUS_VALUES = ['open', 'closed'] as const;
 

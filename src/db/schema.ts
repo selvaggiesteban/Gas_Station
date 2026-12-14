@@ -468,6 +468,12 @@ export const cashDays = sqliteTable(
       .references(() => stores.id, { onDelete: 'cascade' }),
     reportDate: integer('report_date', { mode: 'timestamp_ms' }).notNull(),
     openingCents: integer('opening_cents').notNull().default(0),
+    // NULL = arrastre automático del disponible MP de días anteriores.
+    // Un valor (incluso 0) es una corrección manual para este día.
+    mpOpeningCents: integer('mp_opening_cents'),
+    // Diferencia entre el disponible MP real y el calculado. Puede ser
+    // negativa (pagos hechos con el disponible de Mercado Pago).
+    mpAdjustmentCents: integer('mp_adjustment_cents').notNull().default(0),
     closingDeclaredCents: integer('closing_declared_cents'),
     closingCountedCents: integer('closing_counted_cents'),
     differenceCents: integer('difference_cents'),

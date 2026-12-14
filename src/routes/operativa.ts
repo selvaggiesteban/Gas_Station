@@ -1093,6 +1093,251 @@ function asList(v: unknown): string[] {
   return typeof v === 'string' ? [v] : [];
 }
 
+// Datos y totales de caja compartidos por el resumen HTML, la edición de
+// saldos y la impresión. Así las tres vistas usan exactamente las mismas
+// fórmulas y no vuelven a quedar columnas de ejemplo en el PDF.
+async function cargarDatosCaja(db: Db, storeId: number, selected: Date) {
+  const [cashRows, lineRows, turnos, mpOrders] = await Promise.all([
+    db
+      .select()
+      .from(cashDays)
+      .where(
+        and(
+          eq(cashDays.storeId, storeId),
+          eq(cashDays.reportDate, selected),
+        ),
+      )
+      .limit(1),
+    db
+      .select()
+      .from(cashLines)
+      .where(
+        and(
+          eq(cashLines.storeId, storeId),
+          eq(cashLines.reportDate, selected),
+        ),
+      )
+      .orderBy(asc(cashLines.sort), asc(cashLines.id)),
+    db
+      .select()
+      .from(shiftReports)
+      .where(
+        and(
+          eq(shiftReports.storeId, storeId),
+          gte(shiftReports.reportDate, selected),
+          lt(shiftReports.reportDate, nextDay(selected)),
+        ),
+      )
+      .orderBy(asc(shiftReports.shift)),
+    db
+      .select({ totalCents: sql<number>`coalesce(sum(${orders.totalCents}), 0)` })
+      .from(orders)
+      .where(
+        and(
+          eq(orders.storeId, storeId),
+          eq(orders.paymentMethod, 'mercadopago'),
+          eq(orders.status, 'paid'),
+          gte(orders.createdAt, selected),
+          lt(orders.createdAt, nextDay(selected)),
+        ),
+      )
+      .limit(1),
+  ]);
+  return {
+    cash: cashRows[0] as CashRow | undefined,
+    lineRows,
+    turnos,
+    ventasMpOrdenesCents: mpOrders[0]?.totalCents ?? 0,
+  };
+}
+
+type DatosCaja = Awaited<ReturnType<typeof cargarDatosCaja>>;
+
+function calcularTotalesCaja(data: DatosCaja, prevOpeningCents: number) {
+  const turnoManana = data.turnos.find((t) => t.shift === 'morning');
+  const turnoTarde = data.turnos.find((t) => t.shift === 'evening');
+  const turnoNoche = data.turnos.find((t) => t.shift === 'night');
+  const totalTurnosCents =
+    (turnoManana?.totalSalesCents ?? 0) +
+    (turnoTarde?.totalSalesCents ?? 0) +
+    (turnoNoche?.totalSalesCents ?? 0);
+
+  const salidasBancos = data.lineRows.filter(
+    (l) => l.side === 'salida' && l.kind === 'banco',
+  );
+  const entradasManuales = data.lineRows.filter(
+    (l) => l.side === 'entrada' && l.kind === 'movimiento',
+  );
+  const salidasManuales = data.lineRows.filter(
+    (l) => l.side === 'salida' && l.kind === 'movimiento',
+  );
+  const bancos = data.lineRows.filter(
+    (l) => l.side === 'entrada' && l.kind === 'banco',
+  );
+  const referencias = data.lineRows.filter(
+    (l) => l.side === 'salida' && l.kind === 'referencia',
+  );
+
+  // Ventas MP del día: órdenes online/manuales pagadas + las filas de
+  // Salidas tipo banco. Es lo único que se descuenta del efectivo neto.
+  const ventasMpDiaCents =
+    data.ventasMpOrdenesCents +
+    salidasBancos.reduce((a, l) => a + l.amountCents, 0);
+  const totalEntradasManualesCents = entradasManuales.reduce(
+    (a, l) => a + l.amountCents,
+    0,
+  );
+  const totalSalidasCents = salidasManuales.reduce(
+    (a, l) => a + l.amountCents,
+    0,
+  );
+  // Los dos saldos MP son informativos: no suman en Entradas.
+  const totalEntradasCents =
+    prevOpeningCents + totalTurnosCents + totalEntradasManualesCents;
+  const totalDiaCents = totalEntradasCents - totalSalidasCents;
+  const totalNetoCents = totalDiaCents - ventasMpDiaCents;
+
+  return {
+    turnoManana,
+    turnoTarde,
+    turnoNoche,
+    totalTurnosCents,
+    salidasBancos,
+    entradasManuales,
+    salidasManuales,
+    bancos,
+    referencias,
+    ventasMpDiaCents,
+    totalEntradasCents,
+    totalSalidasCents,
+    totalDiaCents,
+    totalNetoCents,
+  };
+}
+
+// Disponible MP al comenzar el día, sin corrección manual. Se recorre la
+// historia desde el último saldo anterior explícito (o desde el principio)
+// sumando ventas y ajustes. De ese modo también arrastra días sin caja
+// cargada y una venta cargada retroactivamente actualiza los días siguientes.
+async function saldoMpAutomatico(
+  db: Db,
+  storeId: number,
+  selected: Date,
+): Promise<number> {
+  const [cashAnteriores, ordenesMp, salidasMp] = await Promise.all([
+    db
+      .select({
+        reportDate: cashDays.reportDate,
+        mpOpeningCents: cashDays.mpOpeningCents,
+        mpAdjustmentCents: cashDays.mpAdjustmentCents,
+      })
+      .from(cashDays)
+      .where(
+        and(
+          eq(cashDays.storeId, storeId),
+          lt(cashDays.reportDate, selected),
+        ),
+      )
+      .orderBy(asc(cashDays.reportDate)),
+    db
+      .select({
+        dia: sql<string>`date(${orders.createdAt} / 1000, 'unixepoch')`,
+        total: sql<number>`coalesce(sum(${orders.totalCents}), 0)`,
+      })
+      .from(orders)
+      .where(
+        and(
+          eq(orders.storeId, storeId),
+          eq(orders.paymentMethod, 'mercadopago'),
+          eq(orders.status, 'paid'),
+          lt(orders.createdAt, selected),
+        ),
+      )
+      .groupBy(sql`date(${orders.createdAt} / 1000, 'unixepoch')`),
+    db
+      .select({
+        dia: sql<string>`date(${cashLines.reportDate} / 1000, 'unixepoch')`,
+        total: sql<number>`coalesce(sum(${cashLines.amountCents}), 0)`,
+      })
+      .from(cashLines)
+      .where(
+        and(
+          eq(cashLines.storeId, storeId),
+          eq(cashLines.side, 'salida'),
+          eq(cashLines.kind, 'banco'),
+          lt(cashLines.reportDate, selected),
+        ),
+      )
+      .groupBy(sql`date(${cashLines.reportDate} / 1000, 'unixepoch')`),
+  ]);
+
+  const ventasPorDia = new Map<string, number>();
+  for (const row of [...ordenesMp, ...salidasMp]) {
+    ventasPorDia.set(row.dia, (ventasPorDia.get(row.dia) ?? 0) + row.total);
+  }
+  const eventos = new Map(
+    cashAnteriores.map((row) => [dateInput(row.reportDate), row] as const),
+  );
+
+  let saldo = 0;
+  let desde = '';
+  for (const row of cashAnteriores) {
+    if (row.mpOpeningCents !== null) {
+      desde = dateInput(row.reportDate);
+      saldo = row.mpOpeningCents;
+    }
+  }
+  const dias = new Set<string>([
+    ...ventasPorDia.keys(),
+    ...eventos.keys(),
+  ]);
+  for (const dia of [...dias].sort()) {
+    if (desde && dia < desde) continue;
+    saldo += ventasPorDia.get(dia) ?? 0;
+    saldo += eventos.get(dia)?.mpAdjustmentCents ?? 0;
+  }
+  return saldo;
+}
+
+async function obtenerCajaResumen(db: Db, storeId: number, selected: Date) {
+  const anterior = prevDay(selected);
+  const [actual, previo, mpAutomaticoCents] = await Promise.all([
+    cargarDatosCaja(db, storeId, selected),
+    cargarDatosCaja(db, storeId, anterior),
+    saldoMpAutomatico(db, storeId, selected),
+  ]);
+
+  // Si hay apertura guardada, es una corrección manual y tiene prioridad.
+  // Si no, arrastramos el efectivo contado al cierre; si no hubo cierre,
+  // usamos el Total Neto calculado del día anterior.
+  const totalesPrevios = calcularTotalesCaja(
+    previo,
+    previo.cash?.openingCents ?? 0,
+  );
+  const prevOpeningCents = actual.cash
+    ? actual.cash.openingCents
+    : (previo.cash?.closingCountedCents ?? totalesPrevios.totalNetoCents);
+  const totales = calcularTotalesCaja(actual, prevOpeningCents);
+  const mpOpeningCents = actual.cash?.mpOpeningCents ?? mpAutomaticoCents;
+  const mpAdjustmentCents = actual.cash?.mpAdjustmentCents ?? 0;
+  const bancoActualCents =
+    mpOpeningCents + totales.ventasMpDiaCents + mpAdjustmentCents;
+
+  return {
+    ...totales,
+    cash: actual.cash,
+    lineRows: actual.lineRows,
+    turnos: actual.turnos,
+    prevOpeningCents,
+    mpOpeningCents,
+    mpAdjustmentCents,
+    bancoActualCents,
+    fechaInput: dateInput(selected),
+  };
+}
+
+type CajaResumen = Awaited<ReturnType<typeof obtenerCajaResumen>>;
+
 function movimientoRow(
   side: CajaSide,
   kind: CajaKind,
@@ -1219,119 +1464,42 @@ operativaRoutes.get('/operativa/caja', async (c) => {
   const db = dbOf(c);
   const access = await resolveStore(c, db, c.req.query('tienda'));
   if ('error' in access) return denied(c, access.error);
+  const storeId = access.storeId;
   const fecha = str(c.req.query('fecha'));
   const day = fecha ? dayStart(fecha) : null;
   if (fecha && !day) {
     return fail(c, 'Caja diaria', 'Ingresá una fecha válida.', '/operativa/caja');
   }
   const selected = day ?? utcToday();
-  const fechaInput = dateInput(selected);
-
-  const [cashRows, lineRows, turnos, historial, mpOrders, prevCash] = await Promise.all([
-    db
-      .select()
-      .from(cashDays)
-      .where(
-        and(
-          eq(cashDays.storeId, access.storeId),
-          gte(cashDays.reportDate, selected),
-          lt(cashDays.reportDate, nextDay(selected)),
-        ),
-      )
-      .limit(1),
-    db
-      .select()
-      .from(cashLines)
-      .where(
-        and(
-          eq(cashLines.storeId, access.storeId),
-          eq(cashLines.reportDate, selected),
-        ),
-      )
-      .orderBy(asc(cashLines.sort), asc(cashLines.id)),
-    db
-      .select()
-      .from(shiftReports)
-      .where(
-        and(
-          eq(shiftReports.storeId, access.storeId),
-          gte(shiftReports.reportDate, selected),
-          lt(shiftReports.reportDate, nextDay(selected)),
-        ),
-      )
-      .orderBy(asc(shiftReports.shift)),
+  const [caja, historial] = await Promise.all([
+    obtenerCajaResumen(db, access.storeId, selected),
     db
       .select()
       .from(cashDays)
       .where(eq(cashDays.storeId, access.storeId))
       .orderBy(desc(cashDays.reportDate), desc(cashDays.id))
       .limit(20),
-    db
-      .select({ totalCents: sql<number>`coalesce(sum(${orders.totalCents}), 0)` })
-      .from(orders)
-      .where(
-        and(
-          eq(orders.storeId, access.storeId),
-          eq(orders.paymentMethod, 'mercadopago'),
-          eq(orders.status, 'paid'),
-          gte(orders.createdAt, selected),
-          lt(orders.createdAt, nextDay(selected)),
-        ),
-      )
-      .limit(1),
-    db
-      .select({ closingCountedCents: cashDays.closingCountedCents })
-      .from(cashDays)
-      .where(
-        and(
-          eq(cashDays.storeId, access.storeId),
-          eq(cashDays.reportDate, prevDay(selected)),
-          eq(cashDays.status, 'closed'),
-        ),
-      )
-      .orderBy(desc(cashDays.reportDate))
-      .limit(1),
   ]);
-
-  const cash = cashRows[0];
-  const prevOpening = cash ? cash.openingCents : (prevCash[0]?.closingCountedCents ?? 0);
-
-  // Turnos: morning, evening, night → total_cents
-  const turnoManana = turnos.find(t => t.shift === 'morning');
-  const turnoTarde = turnos.find(t => t.shift === 'evening');
-  const turnoNoche = turnos.find(t => t.shift === 'night');
-  const totalTurnos =
-    (turnoManana?.totalSalesCents ?? 0) +
-    (turnoTarde?.totalSalesCents ?? 0) +
-    (turnoNoche?.totalSalesCents ?? 0);
-
-  // Banco (Mercado Pago): órdenes MP pagadas del día + salidas manuales tipo "banco"
-  // (venta MP cargada en Movimientos: no suma en Salidas, se traslada a esta fila)
-  const salidasBancos = lineRows.filter(l => l.side === 'salida' && l.kind === 'banco');
-  const totalBanco =
-    (mpOrders[0]?.totalCents ?? 0) +
-    salidasBancos.reduce((a, l) => a + l.amountCents, 0);
-
-  // Líneas manuales
-  const entradasManuales = lineRows.filter(l => l.side === 'entrada' && l.kind === 'movimiento');
-  const salidasManuales = lineRows.filter(l => l.side === 'salida' && l.kind === 'movimiento');
-  const bancos = lineRows.filter(l => l.side === 'entrada' && l.kind === 'banco');
-  const referencias = lineRows.filter(l => l.side === 'salida' && l.kind === 'referencia');
-
-  const totalEntradasManuales = entradasManuales.reduce((a, l) => a + l.amountCents, 0);
-  const totalSalidasManuales = salidasManuales.reduce((a, l) => a + l.amountCents, 0);
-  const totalBancos = bancos.reduce((a, l) => a + l.amountCents, 0);
-  // totalReferencias = referencias.reduce((a, l) => a + l.amountCents, 0); // no se usa en totales
-
-  // Fórmulas actualizadas:
-  // Entradas = saldo anterior + turnos + entradas manuales (BANCO NO suma a entradas)
-  const totalEntradas = prevOpening + totalTurnos + totalEntradasManuales;
-  // Salidas = salidas manuales (referencias NO suman)
-  const totalSalidas = totalSalidasManuales;
-  // Total del día = Entradas - Salidas
-  const totalDia = totalEntradas - totalSalidas;
-  // Total Neto (efectivo) = Total del día - Banco (MP)
-  const totalNeto = totalDia - totalBanco;
+  const {
+    cash,
+    turnoManana,
+    turnoTarde,
+    turnoNoche,
+    totalTurnosCents,
+    salidasBancos,
+    entradasManuales,
+    salidasManuales,
+    bancos,
+    referencias,
+    prevOpeningCents,
+    mpOpeningCents,
+    bancoActualCents,
+    totalEntradasCents,
+    totalSalidasCents,
+    totalDiaCents,
+    totalNetoCents,
+    fechaInput,
+  } = caja;
 
   const cabecera = `<div class="cabecera-papel" style="display:flex;justify-content:space-between;align-items:center;gap:0.75rem;flex-wrap:wrap">
       <h1>Caja</h1>
@@ -1343,31 +1511,60 @@ operativaRoutes.get('/operativa/caja', async (c) => {
       <p class="sub" style="margin:0">Fecha: <strong>${fmtDay(selected)}</strong>${cash ? ` · <span class="pill"${cash.status === 'closed' ? ' style="background:#52525b"' : ''}>${cash.status === 'open' ? 'Abierta' : 'Cerrada'}</span>` : ''}</p>
     </div>`;
 
-  // Filas de entrada para la tabla de solo lectura
-  const entradasRows = [
-    { label: 'SALDO DÍA ANTERIOR', amount: prevOpening, isSubtotal: false },
-    { label: 'TURNO MAÑANA', amount: turnoManana?.totalSalesCents ?? 0, isSubtotal: false },
-    { label: 'TURNO TARDE', amount: turnoTarde?.totalSalesCents ?? 0, isSubtotal: false },
-    { label: 'TURNO NOCHE', amount: turnoNoche?.totalSalesCents ?? 0, isSubtotal: false },
-    { label: 'TOTAL TURNOS', amount: totalTurnos, isSubtotal: true },
-    // BANCO (Mercado Pago) - auto-poblado, NO suma a entradas, se muestra solo informativo
-    { label: 'BANCO (Mercado Pago)', amount: totalBanco, isSubtotal: false },
-  ].concat(
-    entradasManuales.map(l => ({ label: l.detail.toUpperCase(), amount: l.amountCents, isSubtotal: false })),
-    bancos.map(l => ({ label: l.detail.toUpperCase() + ' (Banco MP)', amount: l.amountCents, isSubtotal: false })),
-  );
+  type CampoSaldo = 'apertura' | 'mp_anterior' | 'banco_actual';
+  type FilaCaja = {
+    label: string;
+    amount: number;
+    isSubtotal?: boolean;
+    bold?: boolean;
+    saldo?: CampoSaldo;
+  };
 
-  const salidasRows = [
-    ...salidasManuales.map(l => ({ label: l.detail.toUpperCase(), amount: l.amountCents, isSubtotal: false })),
-    ...referencias.map(l => ({ label: l.detail.toUpperCase() + ' (ref.)', amount: l.amountCents, isSubtotal: false })),
+  const entradasRows: FilaCaja[] = [
+    { label: 'SALDO DÍA ANTERIOR', amount: prevOpeningCents, saldo: 'apertura' },
+    { label: 'TURNO MAÑANA', amount: turnoManana?.totalSalesCents ?? 0 },
+    { label: 'TURNO TARDE', amount: turnoTarde?.totalSalesCents ?? 0 },
+    { label: 'TURNO NOCHE', amount: turnoNoche?.totalSalesCents ?? 0 },
+    { label: 'TOTAL TURNOS', amount: totalTurnosCents, isSubtotal: true },
+    // Los saldos MP son informativos y no suman en Total Entradas.
+    { label: 'SALDO ANTERIOR BANCO M. PAGO', amount: mpOpeningCents, saldo: 'mp_anterior' },
+    { label: 'BANCO (Mercado Pago)', amount: bancoActualCents, saldo: 'banco_actual' },
+    ...entradasManuales.map((l) => ({ label: l.detail.toUpperCase(), amount: l.amountCents })),
+    ...bancos.map((l) => ({ label: l.detail.toUpperCase() + ' (Banco MP)', amount: l.amountCents })),
   ];
 
-  function renderColumn(title: string, rows: Array<{ label: string; amount: number; isSubtotal?: boolean }>, totalCents: number): string {
-    const cells = rows.map(r => `
-      <tr${r.isSubtotal ? ' style="background:var(--paper-head)"' : ''}>
-        <td${r.isSubtotal ? ' style="font-weight:700;text-transform:uppercase;font-size:0.8rem;letter-spacing:0.05em"' : ''}>${escapeHtml(r.label)}</td>
-        <td class="num"${r.isSubtotal ? ' style="font-weight:700"' : ''}>${formatArs(r.amount)}</td>
-      </tr>`).join('');
+  const salidasRows: FilaCaja[] = [
+    ...salidasManuales.map((l) => ({ label: l.detail.toUpperCase(), amount: l.amountCents })),
+    // La venta MP se ve, pero no suma en Salidas: pasa al disponible MP.
+    ...salidasBancos.map((l) => ({ label: l.detail.toUpperCase(), amount: l.amountCents, bold: true })),
+    ...referencias.map((l) => ({ label: l.detail.toUpperCase() + ' (ref.)', amount: l.amountCents })),
+  ];
+
+  function renderColumn(title: string, rows: FilaCaja[], totalCents: number): string {
+    const cells = rows.map((r) => {
+      const rowStyle = `${r.isSubtotal ? 'background:var(--paper-head);' : ''}${r.bold ? 'font-weight:700;' : ''}`;
+      const labelStyle = r.isSubtotal
+        ? 'font-weight:700;text-transform:uppercase;font-size:0.8rem;letter-spacing:0.05em'
+        : '';
+      const editable = r.saldo
+        ? ` data-saldo-row data-campo="${r.saldo}" data-valor="${(r.amount / 100).toFixed(2)}" title="Doble clic para editar"`
+        : '';
+      const editor = r.saldo
+        ? `<button type="button" data-saldo-edit class="secondary" style="margin:0 0 0 0.35rem;padding:0.1rem 0.4rem;line-height:1.2" title="Editar saldo" aria-label="Editar ${escapeHtml(r.label)}">✎</button>
+           <form method="post" action="/operativa/caja/saldos" data-saldo-form hidden style="gap:0.3rem;align-items:center;margin:0">
+             <input type="hidden" name="fecha" value="${fechaInput}">
+             <input type="hidden" name="tienda" value="${storeId}">
+             <input type="hidden" name="campo" value="${r.saldo}">
+             <input type="number" name="importe" value="${(r.amount / 100).toFixed(2)}" min="0" step="0.01" required inputmode="decimal" aria-label="Nuevo importe de ${escapeHtml(r.label)}" style="width:8rem;max-width:45vw;margin:0;text-align:right;padding:0.25rem">
+             <button type="submit" style="${SMALL_BTN};padding:0.2rem 0.45rem" aria-label="Guardar saldo">✓</button>
+             <button type="button" data-saldo-cancel class="secondary" style="${SMALL_BTN};padding:0.2rem 0.45rem" aria-label="Cancelar edición">×</button>
+           </form>`
+        : '';
+      return `<tr style="${rowStyle}"${editable}>
+        <td style="${labelStyle}">${escapeHtml(r.label)}</td>
+        <td class="num"${r.isSubtotal ? ' style="font-weight:700"' : ''}><span data-saldo-texto>${formatArs(r.amount)}</span>${editor}</td>
+      </tr>`;
+    }).join('');
     return `<section>
       <table class="papel" data-side="${title.toLowerCase()}">
         <thead>
@@ -1384,14 +1581,50 @@ operativaRoutes.get('/operativa/caja', async (c) => {
   }
 
   const resumen = `<div class="grid">
-      ${renderColumn('Entradas', entradasRows, totalEntradas)}
-      ${renderColumn('Salidas', salidasRows, totalSalidas)}
+      ${renderColumn('Entradas', entradasRows, totalEntradasCents)}
+      ${renderColumn('Salidas', salidasRows, totalSalidasCents)}
     </div>
     <div style="display:flex;justify-content:flex-end;gap:1.5rem;flex-wrap:wrap;margin-top:0.85rem;border-top:2px solid var(--paper-border);padding-top:0.75rem;font-size:1.05rem">
-      <p style="margin:0">Total del día: <strong>${formatArs(totalDia)}</strong></p>
-      <p style="margin:0">Total Neto: <strong>${formatArs(totalNeto)}</strong></p>
+      <p style="margin:0">Total del día: <strong>${formatArs(totalDiaCents)}</strong></p>
+      <p style="margin:0">Total Neto: <strong>${formatArs(totalNetoCents)}</strong></p>
     </div>
-    <p class="muted" style="margin-top:0.5rem;font-size:0.85rem">Las filas se editan en <a href="/operativa/caja/movimientos?fecha=${fechaInput}">Movimientos de caja</a>.</p>`;
+    <p class="muted" style="margin-top:0.5rem;font-size:0.85rem">Doble clic (o ✎) para corregir los saldos. Las demás filas se editan en <a href="/operativa/caja/movimientos?fecha=${fechaInput}">Movimientos de caja</a>.</p>
+    <script>
+      (function () {
+        document.querySelectorAll('[data-saldo-row]').forEach(function (row) {
+          var form = row.querySelector('[data-saldo-form]');
+          var texto = row.querySelector('[data-saldo-texto]');
+          var edit = row.querySelector('[data-saldo-edit]');
+          var cancel = row.querySelector('[data-saldo-cancel]');
+          var input = form ? form.querySelector('input[name="importe"]') : null;
+          if (!form || !texto || !edit || !input) return;
+          function abrir() {
+            form.hidden = false;
+            form.style.display = 'inline-flex';
+            texto.hidden = true;
+            edit.hidden = true;
+            input.focus();
+            input.select();
+          }
+          function cerrar() {
+            input.value = row.getAttribute('data-valor') || '0.00';
+            form.hidden = true;
+            form.style.display = 'none';
+            texto.hidden = false;
+            edit.hidden = false;
+          }
+          row.addEventListener('dblclick', function (ev) {
+            if (ev.target.closest('input,button,form')) return;
+            abrir();
+          });
+          edit.addEventListener('click', abrir);
+          if (cancel) cancel.addEventListener('click', cerrar);
+          input.addEventListener('keydown', function (ev) {
+            if (ev.key === 'Escape') cerrar();
+          });
+        });
+      })();
+    </script>`;
 
   return render(
     c,
@@ -1404,6 +1637,79 @@ operativaRoutes.get('/operativa/caja', async (c) => {
     { notice: aviso(c, 'Resumen de caja guardado.') },
   );
 });
+
+// Edición inline de los tres saldos del resumen. El Banco actual guarda un
+// ajuste (no un override fijo): las ventas MP posteriores siguen sumando.
+operativaRoutes.post(
+  '/operativa/caja/saldos',
+  requireRole('admin'),
+  async (c) => {
+    const db = dbOf(c);
+    const user = c.get('user')!;
+    const body = await c.req.parseBody();
+    const access = await resolveStore(c, db, body.tienda);
+    if ('error' in access) return denied(c, access.error);
+    const fecha = dayStart(str(body.fecha));
+    if (!fecha) {
+      return fail(
+        c,
+        'Caja diaria',
+        'Ingresá una fecha válida (AAAA-MM-DD).',
+        '/operativa/caja',
+      );
+    }
+    const fechaInput = dateInput(fecha);
+    const back = `/operativa/caja?fecha=${fechaInput}`;
+    const campo = str(body.campo);
+    if (!['apertura', 'mp_anterior', 'banco_actual'].includes(campo)) {
+      return fail(c, 'Caja diaria', 'El saldo elegido no es válido.', back);
+    }
+    const importe = centsFrom(body.importe);
+    if (importe === null) {
+      return fail(
+        c,
+        'Caja diaria',
+        'Ingresá un importe válido en pesos (0 o mayor).',
+        back,
+      );
+    }
+
+    const caja = await obtenerCajaResumen(db, access.storeId, fecha);
+    const cambios: {
+      openingCents?: number;
+      mpOpeningCents?: number;
+      mpAdjustmentCents?: number;
+    } = {};
+    if (campo === 'apertura') {
+      cambios.openingCents = importe;
+    } else if (campo === 'mp_anterior') {
+      cambios.mpOpeningCents = importe;
+    } else {
+      cambios.mpAdjustmentCents =
+        importe - caja.mpOpeningCents - caja.ventasMpDiaCents;
+    }
+
+    if (caja.cash) {
+      await db
+        .update(cashDays)
+        .set({ ...cambios, updatedAt: new Date() })
+        .where(eq(cashDays.id, caja.cash.id));
+    } else {
+      // Si se edita primero un saldo MP, conservamos como apertura el saldo
+      // de efectivo que ya se estaba mostrando (no lo reiniciamos en cero).
+      await db.insert(cashDays).values({
+        storeId: access.storeId,
+        reportDate: fecha,
+        openingCents: cambios.openingCents ?? caja.prevOpeningCents,
+        mpOpeningCents: cambios.mpOpeningCents ?? null,
+        mpAdjustmentCents: cambios.mpAdjustmentCents ?? 0,
+        status: 'open',
+        openedBy: user.id,
+      });
+    }
+    return c.redirect(`${back}&aviso=1`);
+  },
+);
 
 // ---------- MOVIMIENTOS DE CAJA (carga/edición) ----------
 operativaRoutes.get('/operativa/caja/movimientos', async (c) => {
@@ -3139,71 +3445,7 @@ operativaRoutes.get('/operativa/caja/print', requireRole('admin'), async (c) => 
   const selected = day ?? utcToday();
   const fechaStr = dateInput(selected);
 
-  // Get data
-  const [cash, shiftReportsData, lines, mpOrders] = await Promise.all([
-    db
-      .select()
-      .from(cashDays)
-      .where(
-        and(
-          eq(cashDays.storeId, access.storeId),
-          eq(cashDays.reportDate, selected),
-        ),
-      )
-      .limit(1),
-    db
-      .select()
-      .from(shiftReports)
-      .where(
-        and(
-          eq(shiftReports.storeId, access.storeId),
-          gte(shiftReports.reportDate, selected),
-          lt(shiftReports.reportDate, nextDay(selected)),
-        ),
-      )
-      .orderBy(asc(shiftReports.shift)),
-    db
-      .select()
-      .from(cashLines)
-      .where(
-        and(
-          eq(cashLines.storeId, access.storeId),
-          eq(cashLines.reportDate, selected),
-        ),
-      )
-      .orderBy(asc(cashLines.sort)),
-    db
-      .select({ totalCents: sql<number>`coalesce(sum(${orders.totalCents}), 0)` })
-      .from(orders)
-      .where(
-        and(
-          eq(orders.storeId, access.storeId),
-          eq(orders.paymentMethod, 'mercadopago'),
-          eq(orders.status, 'paid'),
-          gte(orders.createdAt, selected),
-          lt(orders.createdAt, nextDay(selected)),
-        ),
-      )
-      .limit(1),
-  ]);
-
-  const cashDay = cash[0];
-  const prevOpening = cashDay?.openingCents ?? 0;
-  // Mismo criterio que el HTML: órdenes MP pagadas + salidas manuales tipo "banco" (venta MP)
-  const totalBanco =
-    (mpOrders[0]?.totalCents ?? 0) +
-    lines
-      .filter((l) => l.side === 'salida' && l.kind === 'banco')
-      .reduce((a, l) => a + l.amountCents, 0);
-
-  const turnoManana = shiftReportsData.find((t) => t.shift === 'morning');
-  const turnoTarde = shiftReportsData.find((t) => t.shift === 'evening');
-  const turnoNoche = shiftReportsData.find((t) => t.shift === 'night');
-
-  const totalTurnos =
-    (turnoManana?.totalSalesCents ?? 0) +
-    (turnoTarde?.totalSalesCents ?? 0) +
-    (turnoNoche?.totalSalesCents ?? 0);
+  const caja = await obtenerCajaResumen(db, access.storeId, selected);
 
   // Build document
   const docDefinition: any = {
@@ -3228,7 +3470,7 @@ operativaRoutes.get('/operativa/caja/print', requireRole('admin'), async (c) => 
         style: 'sectionHeader',
         margin: [0, 10, 0, 5],
       },
-      buildCajaEntradasTable(cashDay, shiftReportsData),
+      buildCajaEntradasTable(caja),
       { text: '', margin: [0, 10, 0, 0] },
       // Salidas
       {
@@ -3236,7 +3478,7 @@ operativaRoutes.get('/operativa/caja/print', requireRole('admin'), async (c) => 
         style: 'sectionHeader',
         margin: [0, 10, 0, 5],
       },
-      buildCajaSalidasTable(cashDay),
+      buildCajaSalidasTable(caja),
       { text: '', margin: [0, 10, 0, 0] },
       // Totales
       {
@@ -3244,7 +3486,7 @@ operativaRoutes.get('/operativa/caja/print', requireRole('admin'), async (c) => 
         style: 'sectionHeader',
         margin: [0, 10, 0, 5],
       },
-      buildCajaTotalesTable(cashDay, shiftReportsData, totalBanco),
+      buildCajaTotalesTable(caja),
     ],
     styles: {
       header: { fontSize: 16, bold: true, color: '#111111' },
@@ -3267,110 +3509,103 @@ operativaRoutes.get('/operativa/caja/print', requireRole('admin'), async (c) => 
   });
 });
 
-// Helper: build caja entradas table
-function buildCajaEntradasTable(cashDay: any, shiftReportsData: any[]): any {
-  const prevOpening = cashDay?.openingCents ?? 0;
-
-  const turnoManana = shiftReportsData.find((t) => t.shift === 'morning');
-  const turnoTarde = shiftReportsData.find((t) => t.shift === 'evening');
-  const turnoNoche = shiftReportsData.find((t) => t.shift === 'night');
-
-  const totalTurnos =
-    (turnoManana?.totalSalesCents ?? 0) +
-    (turnoTarde?.totalSalesCents ?? 0) +
-    (turnoNoche?.totalSalesCents ?? 0);
-
+// Impresión de caja: mismo modelo y fórmulas que el resumen HTML.
+function buildCajaEntradasTable(caja: CajaResumen): any {
   const rows: any[][] = [
     [
       { text: 'Concepto', style: 'tableHeader' },
       { text: 'Importe ($)', style: 'tableHeader' },
     ],
   ];
+  const add = (label: string, amount: number, bold = false) => {
+    const style = bold ? boldTableCellStyle : baseTableCellStyle;
+    rows.push([
+      { text: label, style },
+      { text: formatArsPdf(amount), style },
+    ]);
+  };
 
-  rows.push([{ text: 'SALDO DÍA ANTERIOR', style: 'tableCell' }, { text: formatArsPdf(prevOpening), style: 'tableCell' }]);
-  rows.push([{ text: 'TURNO MAÑANA', style: 'tableCell' }, { text: formatArsPdf(turnoManana?.totalSalesCents ?? 0), style: 'tableCell' }]);
-  rows.push([{ text: 'TURNO TARDE', style: 'tableCell' }, { text: formatArsPdf(turnoTarde?.totalSalesCents ?? 0), style: 'tableCell' }]);
-  rows.push([{ text: 'TURNO NOCHE', style: 'tableCell' }, { text: formatArsPdf(turnoNoche?.totalSalesCents ?? 0), style: 'tableCell' }]);
-  rows.push([
-    { text: 'TOTAL TURNOS', style: boldTableCellStyle },
-    { text: formatArsPdf((turnoManana?.totalSalesCents ?? 0) + (turnoTarde?.totalSalesCents ?? 0) + (turnoNoche?.totalSalesCents ?? 0)), style: boldTableCellStyle },
-  ]);
+  add('SALDO DÍA ANTERIOR', caja.prevOpeningCents);
+  add('TURNO MAÑANA', caja.turnoManana?.totalSalesCents ?? 0);
+  add('TURNO TARDE', caja.turnoTarde?.totalSalesCents ?? 0);
+  add('TURNO NOCHE', caja.turnoNoche?.totalSalesCents ?? 0);
+  add('TOTAL TURNOS', caja.totalTurnosCents, true);
+  add('SALDO ANTERIOR BANCO M. PAGO', caja.mpOpeningCents);
+  add('BANCO (Mercado Pago)', caja.bancoActualCents);
+  for (const line of caja.entradasManuales) {
+    add(line.detail.toUpperCase(), line.amountCents);
+  }
+  for (const line of caja.bancos) {
+    add(`${line.detail.toUpperCase()} (Banco MP)`, line.amountCents);
+  }
 
   return {
     layout: 'lightHorizontalLines',
-    table: {
-      headerRows: 1,
-      widths: ['*', 'auto'],
-      body: rows,
-    },
+    table: { headerRows: 1, widths: ['*', 'auto'], body: rows },
   };
 }
 
-function buildCajaSalidasTable(cashDay: any): any {
-  // For now, show placeholder - would need cashLines data
+function buildCajaSalidasTable(caja: CajaResumen): any {
   const rows: any[][] = [
     [
       { text: 'Concepto', style: 'tableHeader' },
       { text: 'Importe ($)', style: 'tableHeader' },
     ],
   ];
-
-  rows.push([{ text: 'Sin salidas registradas', style: 'tableCell', colSpan: 2 }, {}]);
+  const add = (label: string, amount: number, bold = false) => {
+    const style = bold ? boldTableCellStyle : baseTableCellStyle;
+    rows.push([
+      { text: label, style },
+      { text: formatArsPdf(amount), style },
+    ]);
+  };
+  for (const line of caja.salidasManuales) {
+    add(line.detail.toUpperCase(), line.amountCents);
+  }
+  // Vta. x M. Pago en negrita; no integra Total Salidas.
+  for (const line of caja.salidasBancos) {
+    add(line.detail.toUpperCase(), line.amountCents, true);
+  }
+  for (const line of caja.referencias) {
+    add(`${line.detail.toUpperCase()} (ref.)`, line.amountCents);
+  }
+  if (rows.length === 1) {
+    rows.push([{ text: 'Sin salidas registradas', style: 'tableCell', colSpan: 2 }, {}]);
+  }
 
   return {
     layout: 'lightHorizontalLines',
-    table: {
-      headerRows: 1,
-      widths: ['*', 'auto'],
-      body: rows,
-    },
+    table: { headerRows: 1, widths: ['*', 'auto'], body: rows },
   };
 }
 
-function buildCajaTotalesTable(cashDay: any, shiftReportsData: any[], totalBanco: number): any {
-  const prevOpening = cashDay?.openingCents ?? 0;
-
-  const turnoManana = shiftReportsData.find((t) => t.shift === 'morning');
-  const turnoTarde = shiftReportsData.find((t) => t.shift === 'evening');
-  const turnoNoche = shiftReportsData.find((t) => t.shift === 'night');
-
-  const totalTurnos =
-    (turnoManana?.totalSalesCents ?? 0) +
-    (turnoTarde?.totalSalesCents ?? 0) +
-    (turnoNoche?.totalSalesCents ?? 0);
-
-  const closingDeclared = cashDay?.closingDeclaredCents ?? 0;
-  const closingCounted = cashDay?.closingCountedCents ?? 0;
-  const difference = cashDay?.differenceCents ?? 0;
-
-  const totalEntradas = prevOpening + totalTurnos;
-  const totalSalidas = 0; // placeholder
-  const totalDia = totalEntradas - totalSalidas;
-  const totalNeto = totalDia - totalBanco;
-
+function buildCajaTotalesTable(caja: CajaResumen): any {
   const rows: any[][] = [
     [
       { text: 'Concepto', style: 'tableHeader' },
       { text: 'Importe ($)', style: 'tableHeader' },
     ],
   ];
+  const add = (label: string, amount: number, bold = true) => {
+    const style = bold ? boldTableCellStyle : baseTableCellStyle;
+    rows.push([
+      { text: label, style },
+      { text: formatArsPdf(amount), style },
+    ]);
+  };
 
-  rows.push([{ text: 'TOTAL ENTRADAS', style: boldTableCellStyle }, { text: formatArsPdf(totalEntradas), style: boldTableCellStyle }]);
-  rows.push([{ text: 'BANCO (Mercado Pago)', style: boldTableCellStyle }, { text: formatArsPdf(totalBanco), style: boldTableCellStyle }]);
-  rows.push([{ text: 'TOTAL SALIDAS', style: boldTableCellStyle }, { text: formatArsPdf(totalSalidas), style: boldTableCellStyle }]);
-  rows.push([{ text: 'TOTAL DEL DÍA', style: boldTableCellStyle }, { text: formatArsPdf(totalDia), style: boldTableCellStyle }]);
-  rows.push([{ text: 'TOTAL NETO (Efectivo)', style: boldTableCellStyle }, { text: formatArsPdf(totalNeto), style: boldTableCellStyle }]);
-  rows.push([{ text: 'CIERRE DECLARADO', style: baseTableCellStyle }, { text: formatArsPdf(closingDeclared), style: baseTableCellStyle }]);
-  rows.push([{ text: 'CIERRE CONTADO', style: baseTableCellStyle }, { text: formatArsPdf(closingCounted), style: baseTableCellStyle }]);
-  rows.push([{ text: 'DIFERENCIA', style: boldTableCellStyle }, { text: formatArsPdf(difference), style: boldTableCellStyle }]);
+  add('TOTAL ENTRADAS', caja.totalEntradasCents);
+  add('BANCO (Mercado Pago)', caja.bancoActualCents);
+  add('TOTAL SALIDAS', caja.totalSalidasCents);
+  add('TOTAL DEL DÍA', caja.totalDiaCents);
+  add('TOTAL NETO (Efectivo)', caja.totalNetoCents);
+  add('CIERRE DECLARADO', caja.cash?.closingDeclaredCents ?? 0, false);
+  add('CIERRE CONTADO', caja.cash?.closingCountedCents ?? 0, false);
+  add('DIFERENCIA', caja.cash?.differenceCents ?? 0);
 
   return {
     layout: 'lightHorizontalLines',
-    table: {
-      headerRows: 1,
-      widths: ['*', 'auto'],
-      body: rows,
-    },
+    table: { headerRows: 1, widths: ['*', 'auto'], body: rows },
   };
 }
 

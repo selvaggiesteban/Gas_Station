@@ -1603,6 +1603,7 @@ operativaRoutes.get('/operativa/caja', async (c) => {
             form.style.display = 'inline-flex';
             texto.hidden = true;
             edit.hidden = true;
+            edit.style.display = 'none';
             input.focus();
             input.select();
           }
@@ -1612,6 +1613,7 @@ operativaRoutes.get('/operativa/caja', async (c) => {
             form.style.display = 'none';
             texto.hidden = false;
             edit.hidden = false;
+            edit.style.display = '';
           }
           row.addEventListener('dblclick', function (ev) {
             if (ev.target.closest('input,button,form')) return;

@@ -41,6 +41,13 @@ export const PAYMENT_METHOD_VALUES = [
 
 // Definido antes de orders (que lo usa como enum de la columna shift).
 export const SHIFT_VALUES = ['morning', 'evening', 'night'] as const;
+export type Shift = (typeof SHIFT_VALUES)[number];
+
+export const SHIFT_LABELS: Record<Shift, string> = {
+  morning: 'Mañana',
+  evening: 'Tarde',
+  night: 'Noche',
+};
 
 export const GOAL_TYPE_VALUES = [
   'points',

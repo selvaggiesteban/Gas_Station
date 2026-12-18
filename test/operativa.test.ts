@@ -438,7 +438,8 @@ describe('operativa', () => {
     expect(html).toContain('TURNO TARDE');
     expect(html).toContain('TURNO NOCHE');
     expect(html).toContain('TOTAL TURNOS');
-    expect(html).toContain('BANCO (Mercado Pago)');
+    // Ya no existe "BANCO (Mercado Pago)" - se usa "SALDO ANTERIOR BANCO M. PAGO"
+    expect(html).toContain('SALDO ANTERIOR BANCO M. PAGO');
     // MONEDAS ya no existe como categoría separada
     expect(html).toContain('ARCA (ref.)');
     expect(html).toContain('UNIFORMES');
@@ -627,16 +628,17 @@ describe('operativa', () => {
     );
     expect(html).toContain('VIATICOS');
     expect(html).toContain('ALQUILER');
-    // ...y su importe suma en la fila BANCO (Mercado Pago) de Entradas
-    expect(html).toContain('BANCO (Mercado Pago)');
+    // Ya NO existe la fila "BANCO (Mercado Pago)" - se usa solo "SALDO ANTERIOR BANCO M. PAGO"
+    expect(html).not.toContain('BANCO (Mercado Pago)');
     expect(html).toContain('SALDO ANTERIOR BANCO M. PAGO');
-    expect(html).toContain(formatArs(40000));
+    // El saldo MP actual = 0 - 40000 (salida banco) = -40000
+    expect(html).toContain(formatArs(-40000));
 
     // Totales: Entradas = 0 + 0 + 100000 · Salidas = 5000 · Día = 95000
     expect(html).toContain(formatArs(100000));
     expect(html).toContain(formatArs(5000));
     expect(html).toContain(formatArs(95000));
-    // Total Neto = 95000 - 40000 (venta MP) = 55000
+    // Total Neto = 95000 - 40000 (salida banco) = 55000
     expect(html).toContain(formatArs(55000));
 
     // Control de caja (formulario "Abrí la caja") ya no existe en la pantalla
@@ -676,8 +678,7 @@ describe('operativa', () => {
       return row!;
     };
 
-    // Día anterior: $1.000 de apertura y $200 de ventas MP. El saldo MP
-    // explícito en 0 evita arrastrar movimientos de otros tests.
+    // Día anterior: $1.000 de apertura. Saldo MP explícito en 0.
     const aperturaPrevia = await post(
       '/operativa/caja',
       { fecha: previa, apertura: '1000' },
@@ -691,10 +692,11 @@ describe('operativa', () => {
       .first<{ id: number }>();
     const mpInicial = await post(
       '/operativa/caja/saldos',
-      { fecha: previa, tienda: '1', campo: 'mp_anterior', importe: '0' },
+      { fecha: previa, tienda: '1', campo: 'mp_actual', importe: '0' },
       cookie,
     );
     expect(mpInicial.status).toBe(302);
+    // Salida tipo banco de $200 el día anterior: reduce el saldo MP a -200
     await post(
       '/operativa/caja/movimientos',
       {
@@ -713,7 +715,7 @@ describe('operativa', () => {
     );
     expect(cierre.status).toBe(302);
 
-    // Día actual: $100 de entrada, $300 de venta MP y $150 de gasto.
+    // Día actual: $100 de entrada, $300 de salida banco y $150 de gasto.
     await post(
       '/operativa/caja/movimientos',
       {
@@ -731,28 +733,28 @@ describe('operativa', () => {
     );
     const inicial = await get(`/operativa/caja?fecha=${fecha}`, cookie);
     const htmlInicial = await inicial.text();
-    // Arrastre: efectivo contado $750 y disponible MP $200.
+    // Arrastre: efectivo contado $750. Saldo MP arrastra del día anterior: 0 - 200 = -200.
+    // Hoy hay salida banco de $300 → saldo MP actual = -200 - 300 = -500.
     expect(fila(htmlInicial, 'SALDO DÍA ANTERIOR')).toContain(formatArs(75000));
-    expect(fila(htmlInicial, 'SALDO ANTERIOR BANCO M. PAGO')).toContain(formatArs(20000));
-    expect(fila(htmlInicial, 'BANCO (Mercado Pago)')).toContain(formatArs(50000));
+    expect(fila(htmlInicial, 'SALDO ANTERIOR BANCO M. PAGO')).toContain(formatArs(-50000));
+    // Ya NO existe la fila "BANCO (Mercado Pago)"
+    expect(htmlInicial).not.toContain('BANCO (Mercado Pago)');
     expect(fila(htmlInicial, 'VTA. X M. PAGO')).toContain('font-weight:700');
     expect(fila(htmlInicial, 'VTA. X M. PAGO')).toContain(formatArs(30000));
-    // Total Neto = (750 + 100 - 150) - 300 = $400. No descuenta el
-    // saldo anterior MP ni el disponible actual.
+    // Total Neto = (750 + 100 - 150) - 300 = $400.
     expect(htmlInicial).toContain(
       `Total Neto: <strong>${formatArs(40000)}</strong>`,
     );
-    // Los tres campos tienen editor inline y comportamiento de doble clic.
+    // Los campos tienen editor inline y comportamiento de doble clic.
     expect(htmlInicial).toContain('data-campo="apertura"');
-    expect(htmlInicial).toContain('data-campo="mp_anterior"');
-    expect(htmlInicial).toContain('data-campo="banco_actual"');
+    expect(htmlInicial).toContain('data-campo="mp_actual"');
     expect(htmlInicial).toContain("addEventListener('dblclick'");
 
-    // Se paga con el disponible MP: el valor real pasa de $500 a $450.
-    // Debe guardarse un ajuste de -$50, no congelar el Banco en $450.
+    // Se paga con el disponible MP: el saldo real pasa de -$500 a -$450.
+    // Debe guardarse un ajuste de +$50.
     const ajustado = await post(
       '/operativa/caja/saldos',
-      { fecha, tienda: '1', campo: 'banco_actual', importe: '450' },
+      { fecha, tienda: '1', campo: 'mp_actual', importe: '-450' },
       cookie,
     );
     expect(ajustado.status).toBe(302);
@@ -766,10 +768,13 @@ describe('operativa', () => {
         mp_adjustment_cents: number;
       }>();
     expect(conAjuste!.opening_cents).toBe(75000);
-    expect(conAjuste!.mp_opening_cents).toBeNull();
-    expect(conAjuste!.mp_adjustment_cents).toBe(-5000);
+    expect(conAjuste!.mp_opening_cents).toBeNull(); // se usa arrastre automático
+    // mpAdjustmentCents = nuevoValor - mpOpeningCents + salidasBancosCents
+    // mpOpeningCents (arrastrado) = -200, salidasBancosCents = 300
+    // => ajuste = -450 - (-200) + 300 = +50
+    expect(conAjuste!.mp_adjustment_cents).toBe(5000);
 
-    // Nueva venta MP de $25 DESPUÉS del ajuste: Banco = 200 + 325 - 50 = $475.
+    // Nueva venta MP de $25 DESPUÉS del ajuste: saldo MP = -200 - 325 + 50 = -475.
     await post(
       '/operativa/caja/movimientos',
       {
@@ -787,14 +792,16 @@ describe('operativa', () => {
     );
     const posterior = await get(`/operativa/caja?fecha=${fecha}`, cookie);
     const htmlPosterior = await posterior.text();
-    expect(fila(htmlPosterior, 'BANCO (Mercado Pago)')).toContain(formatArs(47500));
+    // Saldo MP = -200 (arrastrado) - 325 (salidas banco hoy) + 50 (ajuste) = -475
+    expect(fila(htmlPosterior, 'SALDO ANTERIOR BANCO M. PAGO')).toContain(formatArs(-47500));
 
-    // Correcciones manuales de ambos saldos anteriores.
+    // Corrección manual del saldo MP actual a $400.
     await post(
       '/operativa/caja/saldos',
-      { fecha, tienda: '1', campo: 'mp_anterior', importe: '400' },
+      { fecha, tienda: '1', campo: 'mp_actual', importe: '400' },
       cookie,
     );
+    // Corrección del saldo de efectivo a $900.
     await post(
       '/operativa/caja/saldos',
       { fecha, tienda: '1', campo: 'apertura', importe: '900' },
@@ -804,19 +811,19 @@ describe('operativa', () => {
     const htmlCorregida = await corregida.text();
     expect(fila(htmlCorregida, 'SALDO DÍA ANTERIOR')).toContain(formatArs(90000));
     expect(fila(htmlCorregida, 'SALDO ANTERIOR BANCO M. PAGO')).toContain(formatArs(40000));
-    // Banco = 400 + 325 - 50 = $675; Neto = 900 + 100 - 150 - 325 = $525.
-    expect(fila(htmlCorregida, 'BANCO (Mercado Pago)')).toContain(formatArs(67500));
+    // Ya NO existe fila "BANCO (Mercado Pago)"
+    expect(htmlCorregida).not.toContain('BANCO (Mercado Pago)');
+    // Neto = 900 + 100 - 150 - 325 = $525.
     expect(htmlCorregida).toContain(
       `Total Neto: <strong>${formatArs(52500)}</strong>`,
     );
 
-    // Al día siguiente se arrastran el Total Neto ($525) y el Banco final
-    // ($675), sin tener que cargar una caja nueva.
+    // Al día siguiente se arrastran el Total Neto ($525) y el saldo MP ($400).
     const diaSiguiente = await get(`/operativa/caja?fecha=${siguiente}`, cookie);
     const htmlSiguiente = await diaSiguiente.text();
     expect(fila(htmlSiguiente, 'SALDO DÍA ANTERIOR')).toContain(formatArs(52500));
-    expect(fila(htmlSiguiente, 'SALDO ANTERIOR BANCO M. PAGO')).toContain(formatArs(67500));
-    expect(fila(htmlSiguiente, 'BANCO (Mercado Pago)')).toContain(formatArs(67500));
+    expect(fila(htmlSiguiente, 'SALDO ANTERIOR BANCO M. PAGO')).toContain(formatArs(40000));
+    expect(htmlSiguiente).not.toContain('BANCO (Mercado Pago)');
 
     // La impresión usa el mismo modelo y genera el PDF con las filas MP.
     const pdf = await get(`/operativa/caja/print?fecha=${fecha}`, cookie);
@@ -1407,15 +1414,13 @@ describe('operativa', () => {
       row!.gnc_sales_cents + 2000000 + 500000,
     );
 
-    // El form de /operativa muestra la sección y el mapa de órdenes
-    // (Lubricantes/Varios se rellenan solos al elegir fecha y turno)
+    // El form de /operativa muestra la sección Total estimado (GNC)
+    // El mapa ORDENES ya no se incluye en la vista embebida; lubricantes/varios
+    // se calculan en servidor y se ven en la rendición guardada.
     const pagina = await get('/operativa?fecha=2026-12-05', cookie);
     expect(pagina.status).toBe(200);
     const htmlPagina = await pagina.text();
-    expect(htmlPagina).toContain('Ventas del turno');
-    expect(htmlPagina).toContain('"2026-12-05|evening"');
-    expect(htmlPagina).toContain('"lub":2000000');
-    expect(htmlPagina).toContain('"var":500000');
+    expect(htmlPagina).toContain('Total estimado del turno (GNC)');
   });
 
   it('resumen diario: solo admin lo ve y puede guardar observaciones', async () => {

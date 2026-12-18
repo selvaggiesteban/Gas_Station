@@ -14,6 +14,8 @@ import {
   ORDER_STATUS_VALUES,
   ROLE_VALUES,
   SHIFT_VALUES,
+  SHIFT_LABELS,
+  type Shift,
   announcements,
   auditLogs,
   cashDays,
@@ -1509,6 +1511,7 @@ adminRoutes.get('/admin/ordenes', async (c) => {
       totalCents: orders.totalCents,
       status: orders.status,
       proofKey: orders.proofKey,
+      shift: orders.shift,
       cliente: users.name,
       email: users.email,
       tienda: stores.name,
@@ -1547,6 +1550,7 @@ adminRoutes.get('/admin/ordenes', async (c) => {
       <td style="${TD}">${escapeHtml(o.cliente)}<br><span class="muted">${escapeHtml(o.email)}</span></td>
       <td style="${TD}">${escapeHtml(o.tienda)}</td>
       <td style="${TD}">${o.gestor ? escapeHtml(o.gestor) : '<span class="muted">—</span>'}</td>
+      <td style="${TD}">${o.shift ? SHIFT_LABELS[o.shift as Shift] : '—'}</td>
       <td style="${TD}">${formatArs(o.totalCents)}</td>
       <td style="${TD}"><span class="pill">${ORDER_STATUS_LABELS[o.status] ?? o.status}</span></td>
       <td style="${TD}">${
@@ -1606,12 +1610,13 @@ adminRoutes.get('/admin/ordenes', async (c) => {
             <th style="${TH}">Cliente</th>
             <th style="${TH}">Tienda</th>
             <th style="${TH}">Playero</th>
+            <th style="${TH}">Turno</th>
             <th style="${TH}">Total</th>
             <th style="${TH}">Estado</th>
             <th style="${TH}">Comprobante</th>
             <th style="${TH}">Acciones</th>
           </tr></thead>
-          <tbody>${bodyRows || `<tr><td colspan="9" style="${TD}" class="muted">No hay órdenes para mostrar.</td></tr>`}</tbody>
+          <tbody>${bodyRows || `<tr><td colspan="10" style="${TD}" class="muted">No hay órdenes para mostrar.</td></tr>`}</tbody>
         </table>
         ${paginacion}
       </div>`,

@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import type { Context, Next } from 'hono';
-import { and, asc, desc, eq, gte, isNotNull, like, lt, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, isNotNull, isNull, like, lt, or, sql } from 'drizzle-orm';
 import type { AppEnv } from '../env';
 import type { SessionUser } from '../lib/session';
 import { dbOf, brandOf, requireAuth, requireRole } from '../middleware/auth';
@@ -9,6 +9,7 @@ import type { Db } from '../db';
 import {
   FUEL_PRODUCT_VALUES,
   SHIFT_VALUES,
+  SHIFT_LABELS,
   cashDays,
   cashLines,
   dailyActivities,
@@ -51,12 +52,6 @@ const TD_NUM =
 const SMALL_BTN = 'margin-top:0;padding:0.35rem 0.7rem';
 
 const NO_DATA = 'Sin registros todavía.';
-
-const SHIFT_LABELS: Record<Shift, string> = {
-  morning: 'Mañana',
-  evening: 'Tarde',
-  night: 'Noche',
-};
 
 const FUEL_LABELS: Record<Fuel, string> = {
   nafta: 'Nafta',
@@ -110,11 +105,12 @@ function isFuel(v: string): v is Fuel {
   return (FUEL_PRODUCT_VALUES as readonly string[]).includes(v);
 }
 
-function centsFrom(v: unknown): number | null {
+function centsFrom(v: unknown, allowNegative = false): number | null {
   const s = str(v);
   if (s === '') return null;
   const n = Number(s);
-  if (!Number.isFinite(n) || n < 0) return null;
+  if (!Number.isFinite(n)) return null;
+  if (!allowNegative && n < 0) return null;
   return Math.round(n * 100);
 }
 
@@ -588,6 +584,7 @@ operativaRoutes.get('/operativa', async (c) => {
         status: orders.status,
         paymentMethod: orders.paymentMethod,
         totalCents: orders.totalCents,
+        shift: orders.shift,
       })
       .from(orders)
       .innerJoin(users, eq(orders.userId, users.id))
@@ -630,6 +627,7 @@ operativaRoutes.get('/operativa', async (c) => {
       <td style="${TD}">${fmtDay(o.createdAt)}</td>
       <td style="${TD}">${escapeHtml(o.userName)} · ${escapeHtml(o.userEmail)}</td>
       <td style="${TD}">${escapeHtml(o.number)}</td>
+      <td style="${TD}">${o.shift ? SHIFT_LABELS[o.shift as Shift] : '—'}</td>
       <td style="${TD}">${escapeHtml(STATUS_LABELS[o.status] ?? o.status)}</td>
       <td style="${TD}">${escapeHtml(PAYMENT_LABELS[o.paymentMethod] ?? o.paymentMethod)}</td>
       <td style="${TD_NUM}">${formatArs(o.totalCents)}</td>
@@ -717,11 +715,12 @@ operativaRoutes.get('/operativa', async (c) => {
           <th style="${TH}">Fecha</th>
           <th style="${TH}">Cliente</th>
           <th style="${TH}">Nº Orden</th>
+          <th style="${TH}">Turno</th>
           <th style="${TH}">Estado</th>
           <th style="${TH}">Pago</th>
           <th style="${TH}">Total</th>
         </tr></thead>
-        <tbody>${ordenesHtml || `<tr><td colspan="6" style="${TD}" class="muted">${NO_DATA}</td></tr>`}</tbody>
+        <tbody>${ordenesHtml || `<tr><td colspan="7" style="${TD}" class="muted">${NO_DATA}</td></tr>`}</tbody>
       </table>
       </div>
 
@@ -884,21 +883,11 @@ operativaRoutes.get('/operativa', async (c) => {
           </div>
 
           ${gncPriceInfo}
-          <h4 style="margin-top:1.25rem">Ventas del turno</h4>
-          <p class="muted">Lubricantes y Varios salen solos de las órdenes de este turno. El total unifica GNC + órdenes.</p>
-          <div class="grid" style="gap:0.75rem">
-            <div>
-              <label for="lubricantes_sales">Lubricantes - Importe total (pesos)</label>
-              <input id="lubricantes_sales" name="lubricantes_sales" type="number" step="0.01" min="0" value="${(ventasOrdenes.lub / 100).toFixed(2)}" readonly style="background:#f4f4f5">
-            </div>
-            <div>
-              <label for="varios_sales">Varios - Importe (pesos)</label>
-              <input id="varios_sales" name="varios_sales" type="number" step="0.01" min="0" value="${(ventasOrdenes.var / 100).toFixed(2)}" readonly style="background:#f4f4f5">
-            </div>
-            <div style="grid-column:1/-1">
-              <label for="total_sales">Total ventas del turno (pesos)</label>
-              <input id="total_sales" name="total_sales" type="number" step="0.01" min="0" value="" placeholder="0" readonly style="background:#f4f4f5;font-weight:700;font-size:1.1rem">
-            </div>
+          <h4 style="margin-top:1.25rem">Total estimado del turno (GNC)</h4>
+          <p class="muted">La venta de GNC se calcula desde las lecturas de mangueras. Lubricantes y Varios se suman automáticamente desde las órdenes del turno al guardar.</p>
+          <div style="grid-column:1/-1">
+            <label for="total_sales">Total estimado del turno (pesos)</label>
+            <input id="total_sales" name="total_sales" type="number" step="0.01" min="0" value="" placeholder="0" readonly style="background:#f4f4f5;font-weight:700;font-size:1.1rem">
           </div>
           <div style="margin-top:1rem">
             <button type="submit" class="btn">Guardar rendición</button>
@@ -926,16 +915,10 @@ operativaRoutes.get('/operativa', async (c) => {
       document.querySelectorAll('input[name^="sobre"][name$="_importe"]').forEach(function(el) {
         el.addEventListener('input', calcEns);
       });
-      // Ventas del turno: Lubricantes/Varios salen de las órdenes de ese
-      // día+turno (el servidor los recalcula al guardar).
+      // Total estimado del turno: solo GNC desde lecturas de mangueras.
+      // Lubricantes y Varios se suman en el servidor desde las órdenes del turno.
       var formR = document.getElementById('form-rendicion');
-      var ORDENES = ${JSON.stringify(Object.fromEntries(ordenesPorTurno))};
-      function calcVentas() {
-        var f = formR.querySelector('input[name="fecha"]').value;
-        var t = formR.querySelector('select[name="turno"]').value;
-        var o = ORDENES[f + '|' + t] || { lub: 0, var: 0 };
-        document.getElementById('lubricantes_sales').value = (o.lub / 100).toFixed(2);
-        document.getElementById('varios_sales').value = (o.var / 100).toFixed(2);
+      function calcTotal() {
         var gncEst = 0;
         var priceCents = cents(document.getElementById('gnc_price').value);
         for (var i = 0; i < 6; i++) {
@@ -943,14 +926,12 @@ operativaRoutes.get('/operativa', async (c) => {
           var ci = parseFloat(document.getElementById('r' + i + '_cierre').value || 0);
           if (ci > ap) gncEst += Math.round((ci - ap) * priceCents);
         }
-        document.getElementById('total_sales').value = fmt(gncEst + o.lub + o.var);
+        document.getElementById('total_sales').value = fmt(gncEst);
       }
-      formR.querySelector('input[name="fecha"]').addEventListener('change', calcVentas);
-      formR.querySelector('select[name="turno"]').addEventListener('change', calcVentas);
       formR.querySelectorAll('input[id^="r"]').forEach(function(el) {
-        if (/_apertura$|_cierre$/.test(el.id)) el.addEventListener('input', calcVentas);
+        if (/_apertura$|_cierre$/.test(el.id)) el.addEventListener('input', calcTotal);
       });
-      calcVentas();
+      calcTotal();
     </script>`,
   );
 });
@@ -1129,6 +1110,8 @@ async function cargarDatosCaja(db: Db, storeId: number, selected: Date) {
         ),
       )
       .orderBy(asc(shiftReports.shift)),
+    // Ventas MP del día: solo órdenes ONLINE (sin gestorId) pagadas con MP.
+    // Las órdenes creadas por gestores/admin NO afectan la caja.
     db
       .select({ totalCents: sql<number>`coalesce(sum(${orders.totalCents}), 0)` })
       .from(orders)
@@ -1137,6 +1120,7 @@ async function cargarDatosCaja(db: Db, storeId: number, selected: Date) {
           eq(orders.storeId, storeId),
           eq(orders.paymentMethod, 'mercadopago'),
           eq(orders.status, 'paid'),
+          isNull(orders.gestorId), // Solo órdenes online (sin gestor)
           gte(orders.createdAt, selected),
           lt(orders.createdAt, nextDay(selected)),
         ),
@@ -1147,7 +1131,7 @@ async function cargarDatosCaja(db: Db, storeId: number, selected: Date) {
     cash: cashRows[0] as CashRow | undefined,
     lineRows,
     turnos,
-    ventasMpOrdenesCents: mpOrders[0]?.totalCents ?? 0,
+    ventasMpOnlineCents: mpOrders[0]?.totalCents ?? 0,
   };
 }
 
@@ -1178,11 +1162,12 @@ function calcularTotalesCaja(data: DatosCaja, prevOpeningCents: number) {
     (l) => l.side === 'salida' && l.kind === 'referencia',
   );
 
-  // Ventas MP del día: órdenes online/manuales pagadas + las filas de
-  // Salidas tipo banco. Es lo único que se descuenta del efectivo neto.
-  const ventasMpDiaCents =
-    data.ventasMpOrdenesCents +
-    salidasBancos.reduce((a, l) => a + l.amountCents, 0);
+  // Ventas MP que descuentan del efectivo neto: solo salidas tipo banco.
+  // Las órdenes MP (online) NO afectan la caja.
+  const salidasBancosCents = salidasBancos.reduce(
+    (a, l) => a + l.amountCents,
+    0,
+  );
   const totalEntradasManualesCents = entradasManuales.reduce(
     (a, l) => a + l.amountCents,
     0,
@@ -1191,11 +1176,12 @@ function calcularTotalesCaja(data: DatosCaja, prevOpeningCents: number) {
     (a, l) => a + l.amountCents,
     0,
   );
-  // Los dos saldos MP son informativos: no suman en Entradas.
+  // Los saldos MP son informativos: no suman en Entradas.
   const totalEntradasCents =
     prevOpeningCents + totalTurnosCents + totalEntradasManualesCents;
   const totalDiaCents = totalEntradasCents - totalSalidasCents;
-  const totalNetoCents = totalDiaCents - ventasMpDiaCents;
+  // Total Neto descuenta solo salidas tipo banco (no órdenes MP).
+  const totalNetoCents = totalDiaCents - salidasBancosCents;
 
   return {
     turnoManana,
@@ -1207,7 +1193,7 @@ function calcularTotalesCaja(data: DatosCaja, prevOpeningCents: number) {
     salidasManuales,
     bancos,
     referencias,
-    ventasMpDiaCents,
+    ventasMpDiaCents: salidasBancosCents,
     totalEntradasCents,
     totalSalidasCents,
     totalDiaCents,
@@ -1215,16 +1201,15 @@ function calcularTotalesCaja(data: DatosCaja, prevOpeningCents: number) {
   };
 }
 
-// Disponible MP al comenzar el día, sin corrección manual. Se recorre la
-// historia desde el último saldo anterior explícito (o desde el principio)
-// sumando ventas y ajustes. De ese modo también arrastra días sin caja
-// cargada y una venta cargada retroactivamente actualiza los días siguientes.
+// Saldo MP automático al comenzar el día (sin corrección manual).
+// Arrastra el saldo real día a día: resta salidas tipo banco, suma ajustes.
+// Las órdenes MP online NO afectan el saldo.
 async function saldoMpAutomatico(
   db: Db,
   storeId: number,
   selected: Date,
 ): Promise<number> {
-  const [cashAnteriores, ordenesMp, salidasMp] = await Promise.all([
+  const [cashAnteriores, salidasMp] = await Promise.all([
     db
       .select({
         reportDate: cashDays.reportDate,
@@ -1239,21 +1224,6 @@ async function saldoMpAutomatico(
         ),
       )
       .orderBy(asc(cashDays.reportDate)),
-    db
-      .select({
-        dia: sql<string>`date(${orders.createdAt} / 1000, 'unixepoch')`,
-        total: sql<number>`coalesce(sum(${orders.totalCents}), 0)`,
-      })
-      .from(orders)
-      .where(
-        and(
-          eq(orders.storeId, storeId),
-          eq(orders.paymentMethod, 'mercadopago'),
-          eq(orders.status, 'paid'),
-          lt(orders.createdAt, selected),
-        ),
-      )
-      .groupBy(sql`date(${orders.createdAt} / 1000, 'unixepoch')`),
     db
       .select({
         dia: sql<string>`date(${cashLines.reportDate} / 1000, 'unixepoch')`,
@@ -1271,9 +1241,9 @@ async function saldoMpAutomatico(
       .groupBy(sql`date(${cashLines.reportDate} / 1000, 'unixepoch')`),
   ]);
 
-  const ventasPorDia = new Map<string, number>();
-  for (const row of [...ordenesMp, ...salidasMp]) {
-    ventasPorDia.set(row.dia, (ventasPorDia.get(row.dia) ?? 0) + row.total);
+  const salidasPorDia = new Map<string, number>();
+  for (const row of salidasMp) {
+    salidasPorDia.set(row.dia, (salidasPorDia.get(row.dia) ?? 0) + row.total);
   }
   const eventos = new Map(
     cashAnteriores.map((row) => [dateInput(row.reportDate), row] as const),
@@ -1288,12 +1258,14 @@ async function saldoMpAutomatico(
     }
   }
   const dias = new Set<string>([
-    ...ventasPorDia.keys(),
+    ...salidasPorDia.keys(),
     ...eventos.keys(),
   ]);
   for (const dia of [...dias].sort()) {
     if (desde && dia < desde) continue;
-    saldo += ventasPorDia.get(dia) ?? 0;
+    // Restar salidas tipo banco (pagos hechos con el saldo MP)
+    saldo -= salidasPorDia.get(dia) ?? 0;
+    // Sumar ajustes manuales
     saldo += eventos.get(dia)?.mpAdjustmentCents ?? 0;
   }
   return saldo;
@@ -1320,8 +1292,9 @@ async function obtenerCajaResumen(db: Db, storeId: number, selected: Date) {
   const totales = calcularTotalesCaja(actual, prevOpeningCents);
   const mpOpeningCents = actual.cash?.mpOpeningCents ?? mpAutomaticoCents;
   const mpAdjustmentCents = actual.cash?.mpAdjustmentCents ?? 0;
-  const bancoActualCents =
-    mpOpeningCents + totales.ventasMpDiaCents + mpAdjustmentCents;
+  // Saldo MP actual = saldo anterior - salidas tipo banco + ajuste manual
+  const salidasBancosCents = totales.ventasMpDiaCents; // ya solo incluye salidas banco
+  const saldoMpActualCents = mpOpeningCents - salidasBancosCents + mpAdjustmentCents;
 
   return {
     ...totales,
@@ -1331,7 +1304,7 @@ async function obtenerCajaResumen(db: Db, storeId: number, selected: Date) {
     prevOpeningCents,
     mpOpeningCents,
     mpAdjustmentCents,
-    bancoActualCents,
+    saldoMpActualCents,
     fechaInput: dateInput(selected),
   };
 }
@@ -1493,7 +1466,7 @@ operativaRoutes.get('/operativa/caja', async (c) => {
     referencias,
     prevOpeningCents,
     mpOpeningCents,
-    bancoActualCents,
+    saldoMpActualCents,
     totalEntradasCents,
     totalSalidasCents,
     totalDiaCents,
@@ -1511,7 +1484,7 @@ operativaRoutes.get('/operativa/caja', async (c) => {
       <p class="sub" style="margin:0">Fecha: <strong>${fmtDay(selected)}</strong>${cash ? ` · <span class="pill"${cash.status === 'closed' ? ' style="background:#52525b"' : ''}>${cash.status === 'open' ? 'Abierta' : 'Cerrada'}</span>` : ''}</p>
     </div>`;
 
-  type CampoSaldo = 'apertura' | 'mp_anterior' | 'banco_actual';
+  type CampoSaldo = 'apertura' | 'mp_actual';
   type FilaCaja = {
     label: string;
     amount: number;
@@ -1526,9 +1499,9 @@ operativaRoutes.get('/operativa/caja', async (c) => {
     { label: 'TURNO TARDE', amount: turnoTarde?.totalSalesCents ?? 0 },
     { label: 'TURNO NOCHE', amount: turnoNoche?.totalSalesCents ?? 0 },
     { label: 'TOTAL TURNOS', amount: totalTurnosCents, isSubtotal: true },
-    // Los saldos MP son informativos y no suman en Total Entradas.
-    { label: 'SALDO ANTERIOR BANCO M. PAGO', amount: mpOpeningCents, saldo: 'mp_anterior' },
-    { label: 'BANCO (Mercado Pago)', amount: bancoActualCents, saldo: 'banco_actual' },
+    // Saldo MP actual = saldo anterior - salidas tipo banco + ajuste manual.
+    // Se edita con doble clic; las salidas tipo banco restan automáticamente.
+    { label: 'SALDO ANTERIOR BANCO M. PAGO', amount: saldoMpActualCents, saldo: 'mp_actual' },
     ...entradasManuales.map((l) => ({ label: l.detail.toUpperCase(), amount: l.amountCents })),
     ...bancos.map((l) => ({ label: l.detail.toUpperCase() + ' (Banco MP)', amount: l.amountCents })),
   ];
@@ -1640,8 +1613,8 @@ operativaRoutes.get('/operativa/caja', async (c) => {
   );
 });
 
-// Edición inline de los tres saldos del resumen. El Banco actual guarda un
-// ajuste (no un override fijo): las ventas MP posteriores siguen sumando.
+// Edición inline del saldo MP actual. Guarda un ajuste para que las
+// salidas tipo banco posteriores sigan restando correctamente.
 operativaRoutes.post(
   '/operativa/caja/saldos',
   requireRole('admin'),
@@ -1663,15 +1636,19 @@ operativaRoutes.post(
     const fechaInput = dateInput(fecha);
     const back = `/operativa/caja?fecha=${fechaInput}`;
     const campo = str(body.campo);
-    if (!['apertura', 'mp_anterior', 'banco_actual'].includes(campo)) {
+    if (!['apertura', 'mp_actual'].includes(campo)) {
       return fail(c, 'Caja diaria', 'El saldo elegido no es válido.', back);
     }
-    const importe = centsFrom(body.importe);
+    // Para mp_actual permitimos negativos (deuda MP). Para apertura solo >= 0.
+    const allowNegative = campo === 'mp_actual';
+    const importe = centsFrom(body.importe, allowNegative);
     if (importe === null) {
       return fail(
         c,
         'Caja diaria',
-        'Ingresá un importe válido en pesos (0 o mayor).',
+        allowNegative
+          ? 'Ingresá un importe válido en pesos (puede ser negativo).'
+          : 'Ingresá un importe válido en pesos (0 o mayor).',
         back,
       );
     }
@@ -1684,11 +1661,11 @@ operativaRoutes.post(
     } = {};
     if (campo === 'apertura') {
       cambios.openingCents = importe;
-    } else if (campo === 'mp_anterior') {
-      cambios.mpOpeningCents = importe;
     } else {
-      cambios.mpAdjustmentCents =
-        importe - caja.mpOpeningCents - caja.ventasMpDiaCents;
+      // saldoMpActual = mpOpeningCents - salidasBancosCents + mpAdjustmentCents
+      // => mpAdjustmentCents = nuevoValor - mpOpeningCents + salidasBancosCents
+      const salidasBancosCents = caja.ventasMpDiaCents; // ya solo incluye salidas banco
+      cambios.mpAdjustmentCents = importe - caja.mpOpeningCents + salidasBancosCents;
     }
 
     if (caja.cash) {
@@ -1697,8 +1674,6 @@ operativaRoutes.post(
         .set({ ...cambios, updatedAt: new Date() })
         .where(eq(cashDays.id, caja.cash.id));
     } else {
-      // Si se edita primero un saldo MP, conservamos como apertura el saldo
-      // de efectivo que ya se estaba mostrando (no lo reiniciamos en cero).
       await db.insert(cashDays).values({
         storeId: access.storeId,
         reportDate: fecha,
@@ -3532,8 +3507,8 @@ function buildCajaEntradasTable(caja: CajaResumen): any {
   add('TURNO TARDE', caja.turnoTarde?.totalSalesCents ?? 0);
   add('TURNO NOCHE', caja.turnoNoche?.totalSalesCents ?? 0);
   add('TOTAL TURNOS', caja.totalTurnosCents, true);
-  add('SALDO ANTERIOR BANCO M. PAGO', caja.mpOpeningCents);
-  add('BANCO (Mercado Pago)', caja.bancoActualCents);
+  // Saldo MP actual = saldo anterior - salidas tipo banco + ajuste manual
+  add('SALDO ANTERIOR BANCO M. PAGO', caja.saldoMpActualCents);
   for (const line of caja.entradasManuales) {
     add(line.detail.toUpperCase(), line.amountCents);
   }
@@ -3597,7 +3572,8 @@ function buildCajaTotalesTable(caja: CajaResumen): any {
   };
 
   add('TOTAL ENTRADAS', caja.totalEntradasCents);
-  add('BANCO (Mercado Pago)', caja.bancoActualCents);
+  // Saldo MP actual (informativo): saldo anterior - salidas tipo banco + ajuste
+  add('SALDO BANCO M. PAGO', caja.saldoMpActualCents);
   add('TOTAL SALIDAS', caja.totalSalidasCents);
   add('TOTAL DEL DÍA', caja.totalDiaCents);
   add('TOTAL NETO (Efectivo)', caja.totalNetoCents);
@@ -3807,22 +3783,12 @@ operativaRoutes.get('/operativa/rendicion/nuevo', async (c) => {
         <p class="muted">Completá una fila por manguera usada en el turno. La venta de GNC se calcula automáticamente (final - inicial) × precio.</p>
         ${readingsFormHtml()}
         
-        <h2 style="margin-top:1.25rem">Ventas del turno</h2>
-        <p class="muted">Lubricantes y Varios salen solos de las órdenes de este turno. El total unifica GNC + órdenes.</p>
         ${gncPriceInfo}
-        <div class="grid">
-          <div>
-            <label for="lubricantes_sales">Lubricantes - Importe total (pesos)</label>
-            <input id="lubricantes_sales" name="lubricantes_sales" type="number" step="0.01" min="0" value="${(ventasOrdenes.lub / 100).toFixed(2)}" readonly style="background:#f4f4f5">
-          </div>
-          <div>
-            <label for="varios_sales">Varios - Importe (pesos)</label>
-            <input id="varios_sales" name="varios_sales" type="number" step="0.01" min="0" value="${(ventasOrdenes.var / 100).toFixed(2)}" readonly style="background:#f4f4f5">
-          </div>
-          <div style="grid-column:1/-1">
-            <label for="total_sales">Total ventas del turno (pesos)</label>
-            <input id="total_sales" name="total_sales" type="number" step="0.01" min="0" value="" placeholder="0" readonly style="background:#f4f4f5;font-weight:700;font-size:1.1rem">
-          </div>
+        <h2 style="margin-top:1.25rem">Total estimado del turno (GNC)</h2>
+        <p class="muted">La venta de GNC se calcula desde las lecturas de mangueras. Lubricantes y Varios se suman automáticamente desde las órdenes del turno al guardar.</p>
+        <div style="grid-column:1/-1">
+          <label for="total_sales">Total estimado del turno (pesos)</label>
+          <input id="total_sales" name="total_sales" type="number" step="0.01" min="0" value="" placeholder="0" readonly style="background:#f4f4f5;font-weight:700;font-size:1.1rem">
         </div>
         
         <h2 style="margin-top:1.25rem">Recaudación ensobrada</h2>
@@ -3885,11 +3851,8 @@ operativaRoutes.get('/operativa/rendicion/nuevo', async (c) => {
         function cents(v) { return Math.round(parseFloat(v || 0) * 100); }
         function fmt(v) { return (v/100).toFixed(2); }
         function calc() {
-          // Varios y Lubricantes: importes de las órdenes del turno (solo lectura)
-          var var_ = cents(document.getElementById('varios_sales').value);
-          var lub = cents(document.getElementById('lubricantes_sales').value);
-          // GNC: se calcula en servidor (suma volúmenes mangueras × precio)
-          // Mostramos estimado en cliente para feedback
+          // GNC: se calcula desde las lecturas de mangueras.
+          // Lubricantes y Varios se suman en el servidor desde las órdenes del turno.
           var gncEst = 0;
           var priceCents = cents(document.getElementById('gnc_price').value);
           for (var i = 0; i < 6; i++) {
@@ -3897,7 +3860,7 @@ operativaRoutes.get('/operativa/rendicion/nuevo', async (c) => {
             var c = parseFloat(document.getElementById('r'+i+'_cierre').value || 0);
             if (c > o) gncEst += Math.round((c - o) * priceCents);
           }
-          document.getElementById('total_sales').value = fmt(gncEst + lub + var_);
+          document.getElementById('total_sales').value = fmt(gncEst);
           // Ensobrado
           var totalEns = 0;
           for (var i=1; i<=6; i++) {
@@ -3905,7 +3868,11 @@ operativaRoutes.get('/operativa/rendicion/nuevo', async (c) => {
           }
           document.getElementById('total_ensobrado').value = fmt(totalEns);
         }
-        document.querySelectorAll('input[type="number"]').forEach(function(el) {
+        // Listen to hose readings and sobre inputs
+        document.querySelectorAll('input[id^="r"]').forEach(function(el) {
+          if (/_apertura$|_cierre$/.test(el.id)) el.addEventListener('input', calc);
+        });
+        document.querySelectorAll('input[name^="sobre"][name$="_importe"]').forEach(function(el) {
           el.addEventListener('input', calc);
         });
         // Initial calc
@@ -4385,22 +4352,12 @@ operativaRoutes.get('/operativa/rendicion/:id/editar', requireRole('admin', 'sto
         <p class="muted">Modificá las lecturas. La venta de GNC se recalcula automáticamente (final - inicial) × precio.</p>
         ${readingsHtml}
         
-        <h2 style="margin-top:1.25rem">Ventas del turno</h2>
-        <p class="muted">Lubricantes y Varios salen solos de las órdenes de este turno. El total unifica GNC + órdenes.</p>
         ${gncPriceInfo}
-        <div class="grid">
-          <div>
-            <label for="lubricantes_sales">Lubricantes - Importe total (pesos)</label>
-            <input id="lubricantes_sales" name="lubricantes_sales" type="number" step="0.01" min="0" value="${(ventasOrdenes.lub / 100).toFixed(2)}" readonly style="background:#f4f4f5">
-          </div>
-          <div>
-            <label for="varios_sales">Varios - Importe (pesos)</label>
-            <input id="varios_sales" name="varios_sales" type="number" step="0.01" min="0" value="${(ventasOrdenes.var / 100).toFixed(2)}" readonly style="background:#f4f4f5">
-          </div>
-          <div style="grid-column:1/-1">
-            <label for="total_sales">Total ventas del turno (pesos)</label>
-            <input id="total_sales" name="total_sales" type="number" step="0.01" min="0" value="${(report.totalSalesCents / 100).toFixed(2)}" placeholder="0" readonly style="background:#f4f4f5;font-weight:700;font-size:1.1rem">
-          </div>
+        <h2 style="margin-top:1.25rem">Total estimado del turno (GNC)</h2>
+        <p class="muted">La venta de GNC se calcula desde las lecturas de mangueras. Lubricantes y Varios se suman automáticamente desde las órdenes del turno al guardar.</p>
+        <div style="grid-column:1/-1">
+          <label for="total_sales">Total estimado del turno (pesos)</label>
+          <input id="total_sales" name="total_sales" type="number" step="0.01" min="0" value="${(report.totalSalesCents / 100).toFixed(2)}" placeholder="0" readonly style="background:#f4f4f5;font-weight:700;font-size:1.1rem">
         </div>
         
         <h2 style="margin-top:1.25rem">Recaudación ensobrada</h2>
@@ -4463,9 +4420,8 @@ operativaRoutes.get('/operativa/rendicion/:id/editar', requireRole('admin', 'sto
         function cents(v) { return Math.round(parseFloat(v || 0) * 100); }
         function fmt(v) { return (v/100).toFixed(2); }
         function calc() {
-          // Varios y Lubricantes: importes de las órdenes del turno (solo lectura)
-          var var_ = cents(document.getElementById('varios_sales').value);
-          var lub = cents(document.getElementById('lubricantes_sales').value);
+          // GNC: se calcula desde las lecturas de mangueras.
+          // Lubricantes y Varios se suman en el servidor desde las órdenes del turno.
           var gncEst = 0;
           var priceCents = cents(document.getElementById('gnc_price').value);
           for (var i = 0; i < 6; i++) {
@@ -4473,14 +4429,17 @@ operativaRoutes.get('/operativa/rendicion/:id/editar', requireRole('admin', 'sto
             var c = parseFloat(document.getElementById('r'+i+'_cierre').value || 0);
             if (c > o) gncEst += Math.round((c - o) * priceCents);
           }
-          document.getElementById('total_sales').value = fmt(gncEst + lub + var_);
+          document.getElementById('total_sales').value = fmt(gncEst);
           var totalEns = 0;
           for (var i=1; i<=6; i++) {
             totalEns += cents(document.getElementById('sobre'+i+'_importe').value);
           }
           document.getElementById('total_ensobrado').value = fmt(totalEns);
         }
-        document.querySelectorAll('input[type="number"]').forEach(function(el) {
+        document.querySelectorAll('input[id^="r"]').forEach(function(el) {
+          if (/_apertura$|_cierre$/.test(el.id)) el.addEventListener('input', calc);
+        });
+        document.querySelectorAll('input[name^="sobre"][name$="_importe"]').forEach(function(el) {
           el.addEventListener('input', calc);
         });
         calc();

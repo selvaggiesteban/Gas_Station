@@ -1078,7 +1078,7 @@ function asList(v: unknown): string[] {
 // saldos y la impresión. Así las tres vistas usan exactamente las mismas
 // fórmulas y no vuelven a quedar columnas de ejemplo en el PDF.
 async function cargarDatosCaja(db: Db, storeId: number, selected: Date) {
-  const [cashRows, lineRows, turnos, mpOrders] = await Promise.all([
+  const [cashRows, lineRows, turnos] = await Promise.all([
     db
       .select()
       .from(cashDays)
@@ -1110,28 +1110,11 @@ async function cargarDatosCaja(db: Db, storeId: number, selected: Date) {
         ),
       )
       .orderBy(asc(shiftReports.shift)),
-    // Ventas MP del día: solo órdenes ONLINE (sin gestorId) pagadas con MP.
-    // Las órdenes creadas por gestores/admin NO afectan la caja.
-    db
-      .select({ totalCents: sql<number>`coalesce(sum(${orders.totalCents}), 0)` })
-      .from(orders)
-      .where(
-        and(
-          eq(orders.storeId, storeId),
-          eq(orders.paymentMethod, 'mercadopago'),
-          eq(orders.status, 'paid'),
-          isNull(orders.gestorId), // Solo órdenes online (sin gestor)
-          gte(orders.createdAt, selected),
-          lt(orders.createdAt, nextDay(selected)),
-        ),
-      )
-      .limit(1),
   ]);
   return {
     cash: cashRows[0] as CashRow | undefined,
     lineRows,
     turnos,
-    ventasMpOnlineCents: mpOrders[0]?.totalCents ?? 0,
   };
 }
 

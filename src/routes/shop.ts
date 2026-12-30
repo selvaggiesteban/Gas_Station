@@ -147,7 +147,7 @@ shopRoutes.get('/tienda', async (c) => {
             <button type="submit" style="margin-top:0">Agregá al carrito</button>
           </form>`;
       return `<div class="card">
-        ${p.imageKey ? `<img src="/producto/${p.id}/imagen" alt="${escapeHtml(p.name)}" style="width:100%;max-height:12rem;object-fit:cover;border:1px solid var(--paper-border);border-radius:4px;margin-bottom:0.5rem" loading="lazy">` : ''}
+        ${p.imageKey ? `<div class="tienda-img"><img src="/producto/${p.id}/imagen" alt="${escapeHtml(p.name)}" loading="lazy"></div>` : ''}
         <h2>${escapeHtml(p.name)}</h2>
         <p class="muted">${escapeHtml(p.description)}</p>
         <div class="row"><strong>${formatArs(p.priceCents)}</strong>${stockHtml}</div>
@@ -164,7 +164,7 @@ shopRoutes.get('/tienda', async (c) => {
         <p class="muted">Precios en pesos. Agregá productos y finalizá la compra como quieras.</p>
         <p><a href="/carrito">Ver carrito${escapeHtml(cartLink(cart))}</a></p>
       </div>
-      ${cards || '<div class="card"><p class="muted">No hay productos disponibles por el momento.</p></div>'}`,
+      ${cards ? `<div class="tienda-grid">${cards}</div>` : '<div class="card"><p class="muted">No hay productos disponibles por el momento.</p></div>'}`,
     ) + swRegistrationScript(),
   );
 });
@@ -712,7 +712,7 @@ shopRoutes.get('/tienda/offline', async (c) => {
         : `<span class="pill">Disponible</span> <span class="muted">${p.stock} en stock</span>`;
       // No forms on offline page - user can't add to cart while offline
       return `<div class="card">
-        ${p.imageKey ? `<img src="/producto/${p.id}/imagen" alt="${escapeHtml(p.name)}" style="width:100%;max-height:12rem;object-fit:cover;border:1px solid var(--paper-border);border-radius:4px;margin-bottom:0.5rem" loading="lazy">` : ''}
+        ${p.imageKey ? `<div class="tienda-img"><img src="/producto/${p.id}/imagen" alt="${escapeHtml(p.name)}" loading="lazy"></div>` : ''}
         <h2>${escapeHtml(p.name)}</h2>
         <p class="muted">${escapeHtml(p.description)}</p>
         <div class="row"><strong>${formatArs(p.priceCents)}</strong>${stockHtml}</div>
@@ -729,7 +729,7 @@ shopRoutes.get('/tienda/offline', async (c) => {
         <p class="muted">Los cambios en el carrito se sincronizarán automáticamente cuando recuperes la conexión.</p>
         <p><a href="/carrito">Ver carrito${escapeHtml(cartLink(cart))}</a></p>
       </div>
-      ${cards || '<div class="card"><p class="muted">No hay productos cacheados disponibles.</p></div>'}`,
+      ${cards ? `<div class="tienda-grid">${cards}</div>` : '<div class="card"><p class="muted">No hay productos cacheados disponibles.</p></div>'}`,
     ),
   );
 });

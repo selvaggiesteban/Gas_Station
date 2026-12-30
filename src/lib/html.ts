@@ -185,6 +185,26 @@ table.papel .seccion { background: var(--paper-head); font-weight: 700;
   margin-bottom: 1rem; background: var(--surface); }
 .cabecera-papel h1 { font-size: 1.15rem; margin: 0; font-weight: 700; letter-spacing: 0; }
 .cabecera-papel .sub { font-size: 0.85rem; color: var(--muted); margin-top: 0.25rem; }
+
+/* --- Tienda: grilla de 4 columnas responsive + fotos sin recorte --- */
+.tienda-grid { display: grid; gap: 1rem; grid-template-columns: repeat(4, minmax(0, 1fr));
+  align-items: stretch; }
+.tienda-grid .card { margin-bottom: 0; min-width: 0; display: flex; flex-direction: column; }
+.tienda-img { height: 11rem; display: flex; align-items: center; justify-content: center;
+  border: 1px solid var(--paper-border); border-radius: 4px; margin-bottom: 0.5rem;
+  background: #ffffff; overflow: hidden; }
+.tienda-img img { max-width: 100%; max-height: 100%; width: auto; height: auto;
+  object-fit: contain; display: block; }
+@media (max-width: 1100px) {
+  .tienda-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-width: 820px) {
+  .tienda-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 520px) {
+  .tienda-grid { grid-template-columns: 1fr; }
+  .tienda-img { height: 14rem; }
+}
 `;
 
 function esc(value: string): string {

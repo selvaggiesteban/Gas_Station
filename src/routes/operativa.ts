@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import type { Context, Next } from 'hono';
-import { and, asc, desc, eq, gte, isNotNull, isNull, like, lt, lte, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, like, lt, lte, or, sql } from 'drizzle-orm';
 import type { AppEnv } from '../env';
 import type { SessionUser } from '../lib/session';
 import { dbOf, brandOf, requireAuth, requireRole } from '../middleware/auth';
@@ -16,6 +16,7 @@ import {
   dailyActivitySummary,
   orderItems,
   orders,
+  pointLogs,
   products,
   raffleCoupons,
   salesSummaries,
@@ -30,6 +31,8 @@ import {
   findAutoGestor,
   insertOrderItems,
   insertOrderWithRetry,
+  mimeFromKey,
+  orderPointsFor,
   restoreStock,
 } from '../services/orders';
 import pdfMake from 'pdfmake/build/pdfmake';
@@ -621,6 +624,7 @@ operativaRoutes.get('/operativa', async (c) => {
     .where(and(eq(users.active, true), eq(users.role, 'customer')))
     .orderBy(asc(users.name), asc(users.id));
 
+  const fechaQuery = fechaQ && diaFiltro ? `?fecha=${encodeURIComponent(fechaQ)}` : '';
   const ordenesHtml = ordenes
     .map(
       (o) => `<tr>
@@ -631,6 +635,7 @@ operativaRoutes.get('/operativa', async (c) => {
       <td style="${TD}">${escapeHtml(STATUS_LABELS[o.status] ?? o.status)}</td>
       <td style="${TD}">${escapeHtml(PAYMENT_LABELS[o.paymentMethod] ?? o.paymentMethod)}</td>
       <td style="${TD_NUM}">${formatArs(o.totalCents)}</td>
+      <td style="${TD}"><a class="btn secondary" href="/operativa/ordenes/${o.id}${fechaQuery}" style="${SMALL_BTN}">Ver</a></td>
     </tr>`,
     )
     .join('');
@@ -719,8 +724,9 @@ operativaRoutes.get('/operativa', async (c) => {
           <th style="${TH}">Estado</th>
           <th style="${TH}">Pago</th>
           <th style="${TH}">Total</th>
+          <th style="${TH}">Detalle</th>
         </tr></thead>
-        <tbody>${ordenesHtml || `<tr><td colspan="7" style="${TD}" class="muted">${NO_DATA}</td></tr>`}</tbody>
+        <tbody>${ordenesHtml || `<tr><td colspan="8" style="${TD}" class="muted">${NO_DATA}</td></tr>`}</tbody>
       </table>
       </div>
 
@@ -1048,6 +1054,803 @@ operativaRoutes.post('/operativa/ordenes', async (c) => {
       : '/operativa?aviso=nueva',
   );
 });
+
+function ordenFechaFiltro(raw: unknown): string {
+  const s = str(raw);
+  return s && dayStart(s) ? s : '';
+}
+
+function ordenOperativaAviso(c: Context<AppEnv>): string | undefined {
+  return str(c.req.query('aviso')) === 'ok' ? 'Cambios guardados.' : undefined;
+}
+
+// GET /operativa/ordenes/:id - Detalle de orden para el gestor
+operativaRoutes.get('/operativa/ordenes/:id', async (c) => {
+  const db = dbOf(c);
+  const user = c.get('user')!;
+  const id = idFrom(c.req.param('id'));
+  const fechaFiltro = ordenFechaFiltro(c.req.query('fecha'));
+  const qsFiltro = fechaFiltro ? `?fecha=${encodeURIComponent(fechaFiltro)}` : '';
+  const volverHref = fechaFiltro
+    ? `/operativa?fecha=${encodeURIComponent(fechaFiltro)}`
+    : '/operativa';
+  if (!id) return notFound(c, 'Orden', volverHref);
+  const orderRows = await db
+    .select()
+    .from(orders)
+    .where(eq(orders.id, id))
+    .limit(1);
+  const order = orderRows[0];
+  if (!order) return notFound(c, 'Orden', volverHref);
+  if (!(await canManageStore(db, user, order.storeId))) {
+    return denied(c, 'No tenés permiso sobre la tienda de esta orden.');
+  }
+
+  const [clienteRows, gestorRows, storeRows, items, aprobadorRows] =
+    await Promise.all([
+      db
+        .select({ name: users.name, email: users.email })
+        .from(users)
+        .where(eq(users.id, order.userId))
+        .limit(1),
+      order.gestorId === null
+        ? Promise.resolve([])
+        : db
+            .select({ name: users.name })
+            .from(users)
+            .where(eq(users.id, order.gestorId))
+            .limit(1),
+      db
+        .select({ name: stores.name })
+        .from(stores)
+        .where(eq(stores.id, order.storeId))
+        .limit(1),
+      db
+        .select()
+        .from(orderItems)
+        .where(eq(orderItems.orderId, order.id))
+        .orderBy(asc(orderItems.id)),
+      order.approvedBy === null
+        ? Promise.resolve([])
+        : db
+            .select({ name: users.name })
+            .from(users)
+            .where(eq(users.id, order.approvedBy))
+            .limit(1),
+    ]);
+  const cliente = clienteRows[0];
+  const gestor = gestorRows[0];
+  const store = storeRows[0];
+  const aprobador = aprobadorRows[0];
+
+  const itemsHtml = items
+    .map(
+      (it) => `<tr>
+      <td style="${TD}">${escapeHtml(it.nameSnapshot)}</td>
+      <td style="${TD}">${it.qty}</td>
+      <td style="${TD_NUM}">${formatArs(it.unitPriceCents)}</td>
+      <td style="${TD_NUM}">${formatArs(it.unitPriceCents * it.qty)}</td>
+    </tr>`,
+    )
+    .join('');
+
+  const proofHtml = order.proofKey
+    ? `<p><a href="/operativa/ordenes/${order.id}/comprobante">Ver comprobante</a></p>
+       <img src="/operativa/ordenes/${order.id}/comprobante" alt="Comprobante" style="max-width:100%;border-radius:0.5rem;border:1px solid #e4e4e7;margin-top:0.5rem">`
+    : '<p class="muted">Sin comprobante adjunto.</p>';
+
+  const puedeEditar = order.status === 'paid' || order.status === 'pending';
+  const historial = [
+    order.paidAt
+      ? `<div class="row"><span>Pago registrado</span><span>${fmtMoment(order.paidAt)}</span></div>`
+      : '',
+    order.approvedAt
+      ? `<div class="row"><span>Aprobada</span><span>${fmtMoment(order.approvedAt)}${aprobador ? ` · por ${escapeHtml(aprobador.name)}` : ''}</span></div>`
+      : '',
+    order.notes
+      ? `<div class="row"><span>Notas</span><span>${escapeHtml(order.notes)}</span></div>`
+      : '',
+  ]
+    .filter(Boolean)
+    .join('');
+
+  return render(
+    c,
+    `Orden ${order.number}`,
+    `<div class="card">
+      <h1>Orden ${escapeHtml(order.number)}</h1>
+      <div class="row">
+        <span class="pill">${escapeHtml(STATUS_LABELS[order.status] ?? order.status)}</span>
+        <span class="muted">Creada: ${fmtMoment(order.createdAt)}</span>
+        <span class="muted">Pago: ${escapeHtml(PAYMENT_LABELS[order.paymentMethod] ?? order.paymentMethod)}</span>
+        <span class="muted">Turno: ${order.shift ? SHIFT_LABELS[order.shift] : 'Sin turno'}</span>
+      </div>
+      <p class="muted">Cliente: ${cliente ? `${escapeHtml(cliente.name)} · ${escapeHtml(cliente.email)}` : `#${order.userId}`} · Tienda: ${store ? escapeHtml(store.name) : `#${order.storeId}`}${gestor ? ` · Playero: ${escapeHtml(gestor.name)}` : ''}</p>
+      <div class="row" style="margin-top:0.75rem">
+        <a class="btn secondary" href="${volverHref}">Volver al listado</a>
+        ${puedeEditar ? `<a class="btn" href="/operativa/ordenes/${order.id}/editar${qsFiltro}">Editar</a>` : ''}
+        <a class="btn secondary" href="/operativa/ordenes/${order.id}/print" target="_blank" style="${SMALL_BTN}">Imprimir</a>
+      </div>
+      ${!puedeEditar ? '<p class="muted" style="margin-top:0.5rem">Esta orden no se puede editar por su estado.</p>' : ''}
+    </div>
+    <div class="card">
+      <h2>Productos</h2>
+      <table class="papel">
+        <thead><tr>
+          <th style="${TH}">Producto</th>
+          <th style="${TH}">Cantidad</th>
+          <th style="${TH}">Precio unitario</th>
+          <th style="${TH}">Subtotal</th>
+        </tr></thead>
+        <tbody>${itemsHtml || `<tr><td colspan="4" style="${TD}" class="muted">Sin ítems.</td></tr>`}</tbody>
+      </table>
+      <div class="row" style="margin-top:0.75rem"><span>Subtotal</span><span>${formatArs(order.subtotalCents)}</span></div>
+      <div class="row"><span>Descuento</span><span>-${formatArs(order.discountCents)}</span></div>
+      <div class="row"><strong>Total</strong><strong>${formatArs(order.totalCents)}</strong></div>
+    </div>
+    <div class="card">
+      <h2>Comprobante</h2>
+      ${proofHtml}
+    </div>
+    ${
+      historial
+        ? `<div class="card"><h2>Historial</h2>${historial}</div>`
+        : ''
+    }`,
+    { notice: ordenOperativaAviso(c) },
+  );
+});
+
+// GET /operativa/ordenes/:id/comprobante - Comprobante R2 para el gestor
+operativaRoutes.get('/operativa/ordenes/:id/comprobante', async (c) => {
+  const db = dbOf(c);
+  const user = c.get('user')!;
+  const id = idFrom(c.req.param('id'));
+  if (!id) return c.notFound();
+  const rows = await db
+    .select({ storeId: orders.storeId, proofKey: orders.proofKey })
+    .from(orders)
+    .where(eq(orders.id, id))
+    .limit(1);
+  const row = rows[0];
+  if (!row) return c.notFound();
+  if (!(await canManageStore(db, user, row.storeId))) {
+    return denied(c, 'No tenés permiso sobre la tienda de esta orden.');
+  }
+  if (!row.proofKey) return c.notFound();
+  const obj = await c.env.R2.get(row.proofKey);
+  if (!obj) return c.notFound();
+  const contentType = obj.httpMetadata?.contentType ?? mimeFromKey(row.proofKey);
+  return new Response(obj.body, {
+    headers: {
+      'Content-Type': contentType,
+      'Cache-Control': 'private, max-age=300',
+    },
+  });
+});
+
+// GET /operativa/ordenes/:id/editar - Formulario de edición para el gestor
+operativaRoutes.get('/operativa/ordenes/:id/editar', async (c) => {
+  const db = dbOf(c);
+  const user = c.get('user')!;
+  const id = idFrom(c.req.param('id'));
+  if (!id) return notFound(c, 'Editar orden', '/operativa');
+  const fechaFiltro = ordenFechaFiltro(c.req.query('fecha'));
+  const qsFiltro = fechaFiltro ? `?fecha=${encodeURIComponent(fechaFiltro)}` : '';
+  const detalleHref = `/operativa/ordenes/${id}${qsFiltro}`;
+
+  const orderRows = await db
+    .select()
+    .from(orders)
+    .where(eq(orders.id, id))
+    .limit(1);
+  const order = orderRows[0];
+  if (!order) return notFound(c, 'Orden', '/operativa');
+  if (!(await canManageStore(db, user, order.storeId))) {
+    return denied(c, 'No tenés permiso sobre la tienda de esta orden.');
+  }
+  if (order.status !== 'paid' && order.status !== 'pending') {
+    return fail(
+      c,
+      'Editar orden',
+      'Solo se pueden editar órdenes pagadas o pendientes.',
+      detalleHref,
+    );
+  }
+
+  const [clientesActivos, currentClienteRows, existingItems, activeProducts] =
+    await Promise.all([
+      db
+        .select({ id: users.id, name: users.name, email: users.email })
+        .from(users)
+        .where(and(eq(users.active, true), eq(users.role, 'customer')))
+        .orderBy(asc(users.name), asc(users.id)),
+      db
+        .select({ id: users.id, name: users.name, email: users.email })
+        .from(users)
+        .where(eq(users.id, order.userId))
+        .limit(1),
+      db
+        .select()
+        .from(orderItems)
+        .where(eq(orderItems.orderId, order.id))
+        .orderBy(asc(orderItems.id)),
+      db
+        .select()
+        .from(products)
+        .where(eq(products.active, true))
+        .orderBy(asc(products.name), asc(products.id)),
+    ]);
+
+  const clientes = [...clientesActivos];
+  const currentCliente = currentClienteRows[0];
+  if (currentCliente && !clientes.some((u) => u.id === order.userId)) {
+    clientes.unshift(currentCliente);
+  }
+  const opcionesClientes = clientes
+    .map(
+      (u) =>
+        `<option value="${u.id}"${u.id === order.userId ? ' selected' : ''}>${escapeHtml(u.name)} · ${escapeHtml(u.email)}</option>`,
+    )
+    .join('');
+
+  const oldQtyByProduct = new Map<number, number>();
+  for (const it of existingItems) {
+    if (it.productId !== null) {
+      oldQtyByProduct.set(
+        it.productId,
+        (oldQtyByProduct.get(it.productId) ?? 0) + it.qty,
+      );
+    }
+  }
+  const preservedItems = existingItems.filter((it) => it.productId === null);
+  const existingProductIds = Array.from(oldQtyByProduct.keys());
+  const extraProducts =
+    existingProductIds.length > 0
+      ? await db
+          .select()
+          .from(products)
+          .where(inArray(products.id, existingProductIds))
+      : [];
+  const productMap = new Map<number, typeof products.$inferSelect>();
+  for (const p of activeProducts) productMap.set(p.id, p);
+  for (const p of extraProducts) productMap.set(p.id, p);
+  const candidateProducts = Array.from(productMap.values()).sort(
+    (a, b) => a.name.localeCompare(b.name) || a.id - b.id,
+  );
+
+  const filasProductos = candidateProducts
+    .map((p) => {
+      const oldQty = oldQtyByProduct.get(p.id) ?? 0;
+      return `<tr>
+      <td style="${TD}">${escapeHtml(p.name)}${p.active ? '' : ' <span class="muted">(inactivo)</span>'}</td>
+      <td style="${TD_NUM}">${formatArs(p.priceCents)}</td>
+      <td style="${TD}">${p.stock === null ? 'Ilimitado' : p.stock}</td>
+      <td style="${TD_NUM}">
+        <input type="number" name="qty_${p.id}" form="orden-editar-form" value="${oldQty > 0 ? oldQty : ''}" placeholder="0" min="0" step="1" inputmode="numeric" style="max-width:6rem;text-align:right" aria-label="Cantidad de ${escapeHtml(p.name)}">
+      </td>
+    </tr>`;
+    })
+    .join('');
+
+  const filasPreservadas = preservedItems
+    .map(
+      (it) => `<tr>
+      <td style="${TD}">${escapeHtml(it.nameSnapshot)} <span class="muted">(sin producto)</span></td>
+      <td style="${TD_NUM}">${formatArs(it.unitPriceCents)}</td>
+      <td style="${TD}">—</td>
+      <td style="${TD_NUM}">${it.qty} <span class="muted">(fijo)</span></td>
+    </tr>`,
+    )
+    .join('');
+
+  const turnoOptions = [
+    ...(order.shift === null ? ['<option value="">Sin turno</option>'] : []),
+    `<option value="morning"${order.shift === 'morning' ? ' selected' : ''}>Mañana (06:00–14:00)</option>`,
+    `<option value="evening"${order.shift === 'evening' ? ' selected' : ''}>Tarde (14:00–22:00)</option>`,
+    `<option value="night"${order.shift === 'night' ? ' selected' : ''}>Noche (22:00–06:00)</option>`,
+  ].join('');
+
+  return render(
+    c,
+    `Editar orden ${order.number}`,
+    `<div class="card">
+      <h1>Editar orden ${escapeHtml(order.number)}</h1>
+      <p class="muted">Modificá los datos y las cantidades. Los totales se recalculan al guardar.</p>
+      <form id="orden-editar-form" method="post" action="/operativa/ordenes/${order.id}/editar">
+        <input type="hidden" name="volverFecha" value="${escapeHtml(fechaFiltro)}">
+        <div class="grid" style="gap:0.75rem">
+          <div>
+            <label for="userId">Cliente (playa)</label>
+            <select id="userId" name="userId" required>${opcionesClientes}</select>
+          </div>
+          <div>
+            <label for="pago">Método de pago</label>
+            <select id="pago" name="pago" required>
+              <option value="efectivo"${order.paymentMethod === 'efectivo' ? ' selected' : ''}>Efectivo</option>
+              <option value="mercadopago"${order.paymentMethod === 'mercadopago' ? ' selected' : ''}>Mercado Pago</option>
+            </select>
+          </div>
+          <div>
+            <label for="turno">Turno</label>
+            <select id="turno" name="turno"${order.shift === null ? '' : ' required'}>${turnoOptions}</select>
+          </div>
+          <div>
+            <label for="fecha-orden">Fecha</label>
+            <input id="fecha-orden" name="fecha" type="date" required value="${dateInput(order.createdAt)}">
+          </div>
+        </div>
+        <div style="margin-top:0.5rem">
+          <label for="notas">Notas (opcional)</label>
+          <textarea id="notas" name="notas" rows="2" maxlength="500">${escapeHtml(order.notes ?? '')}</textarea>
+        </div>
+        <div class="card" style="margin-top:0.75rem">
+          <h4>Productos</h4>
+          <p class="muted">Poné la cantidad de cada producto. Los que quedan en 0 se quitan de la orden.</p>
+          <table class="papel">
+            <thead><tr>
+              <th style="${TH}">Producto</th>
+              <th style="${TH}">Precio</th>
+              <th style="${TH}">Stock</th>
+              <th style="${TH}">Cantidad</th>
+            </tr></thead>
+            <tbody>${(filasProductos || filasPreservadas) ? `${filasProductos}${filasPreservadas}` : `<tr><td colspan="4" style="${TD}" class="muted">No hay productos para editar.</td></tr>`}</tbody>
+          </table>
+        </div>
+        <div style="margin-top:0.75rem">
+          <button type="submit" class="btn">Guardá los cambios</button>
+          <a class="btn secondary" href="${detalleHref}">Volver al listado</a>
+        </div>
+      </form>
+    </div>`,
+  );
+});
+
+// POST /operativa/ordenes/:id/editar - Guardar cambios de la orden
+operativaRoutes.post('/operativa/ordenes/:id/editar', async (c) => {
+  const db = dbOf(c);
+  const user = c.get('user')!;
+  const id = idFrom(c.req.param('id'));
+  if (!id) return notFound(c, 'Editar orden', '/operativa');
+  const body = await c.req.parseBody();
+  const fechaFiltro = ordenFechaFiltro(body.volverFecha);
+  const qsFiltro = fechaFiltro ? `?fecha=${encodeURIComponent(fechaFiltro)}` : '';
+  const detalleHref = `/operativa/ordenes/${id}${qsFiltro}`;
+  const editarHref = `/operativa/ordenes/${id}/editar${qsFiltro}`;
+
+  const orderRows = await db
+    .select()
+    .from(orders)
+    .where(eq(orders.id, id))
+    .limit(1);
+  const order = orderRows[0];
+  if (!order) return notFound(c, 'Orden', '/operativa');
+  if (!(await canManageStore(db, user, order.storeId))) {
+    return denied(c, 'No tenés permiso sobre la tienda de esta orden.');
+  }
+  if (order.status !== 'paid' && order.status !== 'pending') {
+    return fail(
+      c,
+      'Editar orden',
+      'Solo se pueden editar órdenes pagadas o pendientes.',
+      detalleHref,
+    );
+  }
+
+  const userId = Number(str(body.userId));
+  const pago = str(body.pago);
+  const turnoRaw = str(body.turno);
+  const notas = str(body.notas);
+  const fechaRaw = str(body.fecha);
+
+  if (!Number.isInteger(userId) || userId <= 0) {
+    return fail(c, 'Editar orden', 'Elegí un cliente.', editarHref);
+  }
+  if (pago !== 'efectivo' && pago !== 'mercadopago') {
+    return fail(c, 'Editar orden', 'Elegí un método de pago válido.', editarHref);
+  }
+
+  let turnoFinal: Shift | null;
+  if (turnoRaw === '') {
+    if (order.shift !== null) {
+      return fail(c, 'Editar orden', 'Elegí un turno válido.', editarHref);
+    }
+    turnoFinal = null;
+  } else if (isShift(turnoRaw)) {
+    turnoFinal = turnoRaw;
+  } else {
+    return fail(c, 'Editar orden', 'Elegí un turno válido.', editarHref);
+  }
+
+  const fechaElegida = fechaRaw ? dayStart(fechaRaw) : null;
+  if (fechaRaw && !fechaElegida) {
+    return fail(c, 'Editar orden', 'Ingresá una fecha válida.', editarHref);
+  }
+
+  const clienteRows = await db
+    .select({ id: users.id, active: users.active })
+    .from(users)
+    .where(eq(users.id, userId))
+    .limit(1);
+  if (
+    !clienteRows[0] ||
+    (!clienteRows[0].active && userId !== order.userId)
+  ) {
+    return fail(
+      c,
+      'Editar orden',
+      'El cliente elegido no existe o está inactivo.',
+      editarHref,
+    );
+  }
+
+  const existingItems = await db
+    .select()
+    .from(orderItems)
+    .where(eq(orderItems.orderId, id));
+  const oldQtyByProduct = new Map<number, number>();
+  for (const it of existingItems) {
+    if (it.productId !== null) {
+      oldQtyByProduct.set(
+        it.productId,
+        (oldQtyByProduct.get(it.productId) ?? 0) + it.qty,
+      );
+    }
+  }
+  const preservedItems = existingItems.filter((it) => it.productId === null);
+  const activeProducts = await db
+    .select()
+    .from(products)
+    .where(eq(products.active, true));
+  const existingProductIds = Array.from(oldQtyByProduct.keys());
+  const extraProducts =
+    existingProductIds.length > 0
+      ? await db
+          .select()
+          .from(products)
+          .where(inArray(products.id, existingProductIds))
+      : [];
+  const productMap = new Map<number, typeof products.$inferSelect>();
+  for (const p of activeProducts) productMap.set(p.id, p);
+  for (const p of extraProducts) productMap.set(p.id, p);
+
+  const parsedLines: Array<{
+    product: typeof products.$inferSelect;
+    oldQty: number;
+    qty: number;
+  }> = [];
+  for (const p of productMap.values()) {
+    const rawQty = body[`qty_${p.id}`];
+    const qty = rawQty === undefined ? 0 : Number(str(rawQty));
+    if (!Number.isInteger(qty) || qty < 0) {
+      return fail(
+        c,
+        'Editar orden',
+        'Las cantidades tienen que ser números enteros.',
+        editarHref,
+      );
+    }
+    const oldQty = oldQtyByProduct.get(p.id) ?? 0;
+    if (!p.active && qty > oldQty) {
+      return fail(
+        c,
+        'Editar orden',
+        `El producto "${p.name}" ya no está disponible.`,
+        editarHref,
+      );
+    }
+    if (qty > oldQty && p.stock !== null && p.stock < qty - oldQty) {
+      return fail(
+        c,
+        'Editar orden',
+        `No hay stock suficiente de "${p.name}" (disponible: ${p.stock}).`,
+        editarHref,
+      );
+    }
+    parsedLines.push({ product: p, oldQty, qty });
+  }
+
+  const newLines = parsedLines
+    .filter((l) => l.qty > 0)
+    .map((l) => ({ product: l.product, qty: l.qty }));
+  if (newLines.length === 0 && preservedItems.length === 0) {
+    return fail(
+      c,
+      'Editar orden',
+      'Poné la cantidad de al menos un producto.',
+      editarHref,
+    );
+  }
+
+  const subtotalCents =
+    newLines.reduce((acc, l) => acc + l.product.priceCents * l.qty, 0) +
+    preservedItems.reduce((acc, it) => acc + it.unitPriceCents * it.qty, 0);
+  const discountCents = Math.min(order.discountCents, subtotalCents);
+  const totalCents = subtotalCents - discountCents;
+
+  const increases = parsedLines
+    .filter((l) => l.qty > l.oldQty)
+    .map((l) => ({ product: l.product, qty: l.qty - l.oldQty }));
+  const decreases = parsedLines
+    .filter((l) => l.qty < l.oldQty)
+    .map((l) => ({ product: l.product, qty: l.oldQty - l.qty }));
+
+  const stock = await decrementStockGuard(db, increases);
+  if (!stock.ok) {
+    return fail(c, 'Editar orden', stock.error, editarHref);
+  }
+  await restoreStock(db, decreases);
+
+  let createdAt = order.createdAt;
+  let paidAt = order.paidAt;
+  if (fechaElegida && dateInput(fechaElegida) !== dateInput(order.createdAt)) {
+    createdAt = fechaElegida;
+    if (order.paidAt !== null) paidAt = fechaElegida;
+  }
+
+  try {
+    await db
+      .delete(orderItems)
+      .where(
+        and(eq(orderItems.orderId, id), isNotNull(orderItems.productId)),
+      );
+    if (newLines.length > 0) {
+      await insertOrderItems(db, id, newLines);
+    }
+    await db
+      .update(orders)
+      .set({
+        userId,
+        paymentMethod: pago,
+        shift: turnoFinal,
+        notes: notas || null,
+        subtotalCents,
+        discountCents,
+        totalCents,
+        createdAt,
+        paidAt,
+        updatedAt: new Date(),
+      })
+      .where(eq(orders.id, id));
+
+    // Ajustar puntos si la orden ya tenía puntos acreditados.
+    const logRows = await db
+      .select()
+      .from(pointLogs)
+      .where(
+        and(
+          eq(pointLogs.reason, 'order'),
+          eq(pointLogs.referenceType, 'order'),
+          eq(pointLogs.referenceId, id),
+        ),
+      );
+    if (logRows.length > 0) {
+      const firstLog = logRows[0]!;
+      const oldPoints = logRows.reduce((sum, l) => sum + l.points, 0);
+      const newPoints = orderPointsFor(totalCents);
+      if (userId !== order.userId && firstLog.userId !== userId) {
+        if (oldPoints > 0) {
+          await db
+            .update(users)
+            .set({ points: sql`max(0, ${users.points} - ${oldPoints})` })
+            .where(eq(users.id, firstLog.userId));
+        }
+        if (newPoints > 0) {
+          await db
+            .update(users)
+            .set({ points: sql`${users.points} + ${newPoints}` })
+            .where(eq(users.id, userId));
+        }
+        await db
+          .update(pointLogs)
+          .set({ userId, points: newPoints })
+          .where(eq(pointLogs.id, firstLog.id));
+      } else {
+        const delta = newPoints - oldPoints;
+        if (delta !== 0) {
+          await db
+            .update(users)
+            .set({ points: sql`max(0, ${users.points} + ${delta})` })
+            .where(eq(users.id, firstLog.userId));
+        }
+        await db
+          .update(pointLogs)
+          .set({ points: newPoints })
+          .where(eq(pointLogs.id, firstLog.id));
+      }
+    }
+  } catch (err) {
+    // Revertir movimientos de stock si falló la escritura.
+    await restoreStock(db, increases);
+    for (const d of decreases) {
+      await db.run(
+        sql`update products set stock = stock - ${d.qty} where id = ${d.product.id} and stock is not null and stock >= ${d.qty}`,
+      );
+    }
+    throw err;
+  }
+
+  const params = new URLSearchParams();
+  params.set('aviso', 'ok');
+  if (fechaFiltro) params.set('fecha', fechaFiltro);
+  return c.redirect(`/operativa/ordenes/${id}?${params.toString()}`);
+});
+
+// GET /operativa/ordenes/:id/print - PDF de la orden para el gestor
+operativaRoutes.get(
+  '/operativa/ordenes/:id/print',
+  requireRole('admin', 'store_manager'),
+  async (c) => {
+    const db = dbOf(c);
+    const user = c.get('user')!;
+    const id = idFrom(c.req.param('id'));
+    if (!id) return notFound(c, 'Orden', '/operativa');
+    const orderRows = await db
+      .select()
+      .from(orders)
+      .where(eq(orders.id, id))
+      .limit(1);
+    const order = orderRows[0];
+    if (!order) return notFound(c, 'Orden', '/operativa');
+    if (!(await canManageStore(db, user, order.storeId))) {
+      return denied(c, 'No tenés permiso sobre la tienda de esta orden.');
+    }
+
+    const [clienteRows, gestorRows, storeRows, items] = await Promise.all([
+      db
+        .select({ name: users.name, email: users.email })
+        .from(users)
+        .where(eq(users.id, order.userId))
+        .limit(1),
+      order.gestorId === null
+        ? Promise.resolve([])
+        : db
+            .select({ name: users.name })
+            .from(users)
+            .where(eq(users.id, order.gestorId))
+            .limit(1),
+      db
+        .select({ name: stores.name })
+        .from(stores)
+        .where(eq(stores.id, order.storeId))
+        .limit(1),
+      db
+        .select()
+        .from(orderItems)
+        .where(eq(orderItems.orderId, order.id))
+        .orderBy(asc(orderItems.id)),
+    ]);
+    const cliente = clienteRows[0];
+    const gestor = gestorRows[0];
+    const store = storeRows[0];
+
+    const headerRow = (labels: string[]): any[] =>
+      labels.map((l) => ({ text: l, style: 'tableHeader' }));
+    const cell = (v: string): any => ({ text: v, style: 'tableCell' });
+    const boldCell = (v: string): any => ({ text: v, style: 'tableBold' });
+
+    const itemsRows: any[][] = [
+      headerRow(['Producto', 'Cantidad', 'Precio unitario', 'Subtotal']),
+      ...items.map((it) => [
+        cell(it.nameSnapshot),
+        cell(String(it.qty)),
+        cell(formatArsPdf(it.unitPriceCents)),
+        cell(formatArsPdf(it.unitPriceCents * it.qty)),
+      ]),
+    ];
+    if (items.length === 0) {
+      itemsRows.push([
+        { text: 'Sin ítems.', colSpan: 4, style: 'tableCell' },
+        {},
+        {},
+        {},
+      ]);
+    }
+
+    const totalsRows: any[][] = [
+      [
+        cell('Subtotal'),
+        { text: formatArsPdf(order.subtotalCents), style: 'tableCell', alignment: 'right' },
+      ],
+      [
+        cell('Descuento'),
+        { text: `-${formatArsPdf(order.discountCents)}`, style: 'tableCell', alignment: 'right' },
+      ],
+      [
+        boldCell('Total'),
+        { text: formatArsPdf(order.totalCents), style: 'tableBold', alignment: 'right' },
+      ],
+    ];
+
+    const docDefinition: any = {
+      pageOrientation: 'portrait',
+      pageMargins: [20, 20, 20, 20],
+      content: [
+        {
+          text: 'LESCO GNC - Orden',
+          style: 'header',
+          alignment: 'center',
+          margin: [0, 0, 0, 5],
+        },
+        {
+          text: `Orden: ${order.number} | Estado: ${STATUS_LABELS[order.status] ?? order.status} | Pago: ${PAYMENT_LABELS[order.paymentMethod] ?? order.paymentMethod}`,
+          style: 'subheader',
+          alignment: 'center',
+          margin: [0, 0, 0, 3],
+        },
+        {
+          text: `Fecha: ${fmtMoment(order.createdAt)} | Turno: ${order.shift ? SHIFT_LABELS[order.shift] : 'Sin turno'} | Tienda: ${store ? store.name : `#${order.storeId}`}`,
+          style: 'subheader',
+          alignment: 'center',
+          margin: [0, 0, 0, 3],
+        },
+        {
+          text: `Cliente: ${cliente ? `${cliente.name} (${cliente.email})` : `#${order.userId}`}${gestor ? ` | Playero: ${gestor.name}` : ''}`,
+          style: 'subheader',
+          alignment: 'center',
+          margin: [0, 0, 0, 10],
+        },
+        {
+          text: 'Productos',
+          style: 'sectionHeader',
+          margin: [0, 10, 0, 5],
+        },
+        {
+          table: { widths: ['*', 55, 95, 95], body: itemsRows },
+          layout: 'lightHorizontalLines',
+        },
+        { text: '', margin: [0, 10, 0, 0] },
+        {
+          columns: [
+            { text: '', width: '*' },
+            {
+              width: 220,
+              table: { widths: [100, 120], body: totalsRows },
+              layout: 'noBorders',
+            },
+          ],
+        },
+        ...(order.notes
+          ? [
+              { text: '', margin: [0, 10, 0, 0] },
+              {
+                text: `Notas: ${order.notes}`,
+                style: 'observaciones',
+                margin: [0, 5, 0, 0],
+              },
+            ]
+          : []),
+      ],
+      styles: {
+        header: { fontSize: 16, bold: true, color: '#111111' },
+        subheader: { fontSize: 10, color: '#666666' },
+        sectionHeader: { fontSize: 12, bold: true, color: '#333333' },
+        tableHeader: { bold: true, fontSize: 8, fillColor: '#f0f0f0', color: '#111111' },
+        tableCell: { fontSize: 8, color: '#111111' },
+        tableBold: { fontSize: 8, bold: true, color: '#111111' },
+        observaciones: { fontSize: 9, italics: true, color: '#444444' },
+      },
+      defaultStyle: { font: 'Roboto' },
+    };
+
+    let pdfBuffer: Uint8Array;
+    try {
+      const pdfDoc = pdfMake.createPdf(docDefinition);
+      pdfBuffer = await pdfDoc.getBuffer().then((buffer: Buffer) => new Uint8Array(buffer));
+    } catch (e) {
+      console.error('[PDF ERROR]', e);
+      return c.json({ error: 'PDF generation failed', detail: String(e) }, 500);
+    }
+
+    const safeNumber = order.number.replace(/[^A-Za-z0-9._-]/g, '_');
+    return new Response(pdfBuffer as unknown as BodyInit, {
+      headers: {
+        'Content-Type': 'application/pdf',
+        'Content-Disposition': `inline; filename="orden-${safeNumber}.pdf"`,
+      },
+    });
+  },
+);
 
 
 const CAJA_MAX_FILAS = 60;

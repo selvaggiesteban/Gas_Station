@@ -285,6 +285,232 @@ describe('operativa', () => {
     expect(await count('orders')).toBe(antes);
   });
 
+  it('gestor: órdenes tienen botón Ver, detalle, edición (stock/total/puntos) e impresión', async () => {
+    const gestor = await registerAs(
+      'Gestor Orden Detalle',
+      uniqueEmail('gestor-orden-detalle'),
+      'store_manager',
+    );
+    const clienteEmail = uniqueEmail('cliente-orden-detalle');
+    await register('Cliente Orden Detalle', clienteEmail);
+    const clienteRow = await env.DB.prepare(
+      'select id from users where email = ?',
+    )
+      .bind(clienteEmail)
+      .first<{ id: number }>();
+    const clienteId = clienteRow!.id;
+
+    const ts = Date.now();
+    const productName = `Producto Detalle ${ts}`;
+    const prod = await env.DB.prepare(
+      "insert into products (name, slug, description, price_cents, stock) values (?, ?, '', 500000, 10)",
+    )
+      .bind(productName, `producto-detalle-${ts}`)
+      .run();
+    const productId = Number(prod.meta.last_row_id);
+
+    const creada = await post(
+      '/operativa/ordenes',
+      {
+        tienda: '1',
+        userId: String(clienteId),
+        turno: 'evening',
+        pago: 'efectivo',
+        fecha: '2026-12-04',
+        notas: 'nota original',
+        [`qty_${productId}`]: '2',
+      },
+      gestor,
+    );
+    expect(creada.status).toBe(302);
+    const row = await env.DB.prepare(
+      'select id, number from orders order by id desc limit 1',
+    ).first<{ id: number; number: string }>();
+    const orderId = row!.id;
+
+    // Puntos acreditados por la orden original (1.000.000 cents => 1000 puntos)
+    const puntosAntes = await env.DB.prepare(
+      'select points from users where id = ?',
+    )
+      .bind(clienteId)
+      .first<{ points: number }>();
+    expect(puntosAntes!.points).toBe(1000);
+
+    // Listado gestor: columna Detalle con botón Ver conservando el filtro
+    const listado = await get('/operativa?fecha=2026-12-04', gestor);
+    expect(listado.status).toBe(200);
+    const htmlListado = await listado.text();
+    expect(htmlListado).toContain('>Detalle<');
+    expect(htmlListado).toContain(
+      `href="/operativa/ordenes/${orderId}?fecha=2026-12-04"`,
+    );
+    expect(htmlListado).toContain('>Ver<');
+
+    // Detalle: Volver al listado, Editar, Imprimir + datos de la orden
+    const detalle = await get(
+      `/operativa/ordenes/${orderId}?fecha=2026-12-04`,
+      gestor,
+    );
+    expect(detalle.status).toBe(200);
+    const htmlDetalle = await detalle.text();
+    expect(htmlDetalle).toContain('Volver al listado');
+    expect(htmlDetalle).toContain('href="/operativa?fecha=2026-12-04"');
+    expect(htmlDetalle).toContain('Editar');
+    expect(htmlDetalle).toContain(
+      `/operativa/ordenes/${orderId}/editar?fecha=2026-12-04`,
+    );
+    expect(htmlDetalle).toContain(`/operativa/ordenes/${orderId}/print`);
+    expect(htmlDetalle).toContain('>Imprimir<');
+    expect(htmlDetalle).toContain(row!.number);
+    expect(htmlDetalle).toContain(productName);
+    expect(htmlDetalle).toContain('Tarde');
+    expect(htmlDetalle).toContain(formatArs(1000000));
+
+    // Edición GET
+    const editar = await get(
+      `/operativa/ordenes/${orderId}/editar?fecha=2026-12-04`,
+      gestor,
+    );
+    expect(editar.status).toBe(200);
+    const htmlEditar = await editar.text();
+    expect(htmlEditar).toContain(`action="/operativa/ordenes/${orderId}/editar"`);
+    expect(htmlEditar).toContain(`name="qty_${productId}"`);
+    expect(htmlEditar).toContain('value="2"');
+
+    // Edición POST: bajar cantidad 2 → 1 (stock 8 → 9, total $5.000, puntos 1000 → 500)
+    const guardada = await post(
+      `/operativa/ordenes/${orderId}/editar`,
+      {
+        userId: String(clienteId),
+        pago: 'mercadopago',
+        turno: 'night',
+        fecha: '2026-12-05',
+        notas: 'nota editada',
+        volverFecha: '2026-12-04',
+        [`qty_${productId}`]: '1',
+      },
+      gestor,
+    );
+    expect(guardada.status).toBe(302);
+    expect(guardada.headers.get('location')).toBe(
+      `/operativa/ordenes/${orderId}?aviso=ok&fecha=2026-12-04`,
+    );
+
+    const after = await env.DB.prepare(
+      'select subtotal_cents, total_cents, payment_method, shift, notes, created_at, paid_at from orders where id = ?',
+    )
+      .bind(orderId)
+      .first<{
+        subtotal_cents: number;
+        total_cents: number;
+        payment_method: string;
+        shift: string;
+        notes: string;
+        created_at: number;
+        paid_at: number;
+      }>();
+    expect(after!.subtotal_cents).toBe(500000);
+    expect(after!.total_cents).toBe(500000);
+    expect(after!.payment_method).toBe('mercadopago');
+    expect(after!.shift).toBe('night');
+    expect(after!.notes).toBe('nota editada');
+    expect(after!.created_at).toBe(Date.UTC(2026, 11, 5));
+    expect(after!.paid_at).toBe(Date.UTC(2026, 11, 5));
+
+    const stockRow = await env.DB.prepare('select stock from products where id = ?')
+      .bind(productId)
+      .first<{ stock: number }>();
+    expect(stockRow!.stock).toBe(9);
+
+    const itemRow = await env.DB.prepare(
+      'select qty from order_items where order_id = ? and product_id = ?',
+    )
+      .bind(orderId, productId)
+      .first<{ qty: number }>();
+    expect(itemRow!.qty).toBe(1);
+
+    const puntosDespues = await env.DB.prepare(
+      'select points from users where id = ?',
+    )
+      .bind(clienteId)
+      .first<{ points: number }>();
+    expect(puntosDespues!.points).toBe(500);
+    const logRow = await env.DB.prepare(
+      "select points from point_logs where reason = 'order' and reference_type = 'order' and reference_id = ?",
+    )
+      .bind(orderId)
+      .first<{ points: number }>();
+    expect(logRow!.points).toBe(500);
+
+    // Detalle aviso de guardado
+    const detalleOk = await get(
+      `/operativa/ordenes/${orderId}?aviso=ok&fecha=2026-12-04`,
+      gestor,
+    );
+    expect(detalleOk.status).toBe(200);
+    expect(await detalleOk.text()).toContain('Cambios guardados.');
+
+    // Imprimir PDF
+    const pdf = await get(`/operativa/ordenes/${orderId}/print`, gestor);
+    expect(pdf.status).toBe(200);
+    expect(pdf.headers.get('content-type')).toBe('application/pdf');
+    expect(pdf.headers.get('content-disposition')).toContain(
+      `orden-${row!.number}.pdf`,
+    );
+    const pdfBuf = new Uint8Array(await pdf.arrayBuffer());
+    expect(
+      String.fromCharCode(
+        pdfBuf[0] ?? 0,
+        pdfBuf[1] ?? 0,
+        pdfBuf[2] ?? 0,
+        pdfBuf[3] ?? 0,
+      ),
+    ).toBe('%PDF');
+    expect(pdfBuf.byteLength).toBeGreaterThan(500);
+
+    // Validaciones de edición: sin productos → 422; stock insuficiente → 422
+    const sinProductos = await post(
+      `/operativa/ordenes/${orderId}/editar`,
+      {
+        userId: String(clienteId),
+        pago: 'efectivo',
+        turno: 'evening',
+        fecha: '2026-12-05',
+        [`qty_${productId}`]: '0',
+      },
+      gestor,
+    );
+    expect(sinProductos.status).toBe(422);
+    const stockInsuf = await post(
+      `/operativa/ordenes/${orderId}/editar`,
+      {
+        userId: String(clienteId),
+        pago: 'efectivo',
+        turno: 'evening',
+        fecha: '2026-12-05',
+        [`qty_${productId}`]: '20',
+      },
+      gestor,
+    );
+    expect(stockInsuf.status).toBe(422);
+    const stockRow2 = await env.DB.prepare('select stock from products where id = ?')
+      .bind(productId)
+      .first<{ stock: number }>();
+    expect(stockRow2!.stock).toBe(9);
+
+    // Permisos: cliente 403, sin sesión 302, inexistente 404
+    const clienteSesion = await register(
+      'Otro Cliente Detalle',
+      uniqueEmail('otro-cliente-detalle'),
+    );
+    expect((await get(`/operativa/ordenes/${orderId}`, clienteSesion)).status).toBe(403);
+    const sinSesion = await get(`/operativa/ordenes/${orderId}`);
+    expect(sinSesion.status).toBe(302);
+    expect(sinSesion.headers.get('location')).toBe('/login');
+    const inexistente = await get('/operativa/ordenes/99999999', gestor);
+    expect(inexistente.status).toBe(404);
+  });
+
   it('caja: crear, listar y cerrar con diferencia calculada en el servidor', async () => {
     const cookie = await registerAs(
       'Caja Admin',

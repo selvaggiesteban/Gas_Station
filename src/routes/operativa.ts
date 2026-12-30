@@ -635,7 +635,7 @@ operativaRoutes.get('/operativa', async (c) => {
       <td style="${TD}">${escapeHtml(STATUS_LABELS[o.status] ?? o.status)}</td>
       <td style="${TD}">${escapeHtml(PAYMENT_LABELS[o.paymentMethod] ?? o.paymentMethod)}</td>
       <td style="${TD_NUM}">${formatArs(o.totalCents)}</td>
-      <td style="${TD}"><a class="btn secondary" href="/operativa/ordenes/${o.id}${fechaQuery}" style="${SMALL_BTN}">Ver</a></td>
+      <td style="${TD}"><a href="/operativa/ordenes/${o.id}${fechaQuery}">Ver</a></td>
     </tr>`,
     )
     .join('');
@@ -1166,10 +1166,10 @@ operativaRoutes.get('/operativa/ordenes/:id', async (c) => {
         <span class="muted">Turno: ${order.shift ? SHIFT_LABELS[order.shift] : 'Sin turno'}</span>
       </div>
       <p class="muted">Cliente: ${cliente ? `${escapeHtml(cliente.name)} · ${escapeHtml(cliente.email)}` : `#${order.userId}`} · Tienda: ${store ? escapeHtml(store.name) : `#${order.storeId}`}${gestor ? ` · Playero: ${escapeHtml(gestor.name)}` : ''}</p>
-      <div class="row" style="margin-top:0.75rem">
-        <a class="btn secondary" href="${volverHref}">Volver al listado</a>
-        ${puedeEditar ? `<a class="btn" href="/operativa/ordenes/${order.id}/editar${qsFiltro}">Editar</a>` : ''}
-        <a class="btn secondary" href="/operativa/ordenes/${order.id}/print" target="_blank" style="${SMALL_BTN}">Imprimir</a>
+      <div class="row" style="margin-top:0.75rem;align-items:center">
+        <a class="btn secondary" href="${volverHref}" style="margin-top:0">Volver al listado</a>
+        ${puedeEditar ? `<a class="btn" href="/operativa/ordenes/${order.id}/editar${qsFiltro}" style="margin-top:0">Editar</a>` : ''}
+        <a class="btn secondary" href="/operativa/ordenes/${order.id}/print" target="_blank" style="margin-top:0">Imprimir</a>
       </div>
       ${!puedeEditar ? '<p class="muted" style="margin-top:0.5rem">Esta orden no se puede editar por su estado.</p>' : ''}
     </div>

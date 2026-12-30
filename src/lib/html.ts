@@ -21,7 +21,7 @@ body.public { --brand: #0a0a0a; --on-brand: #ffffff; --brand-contrast: #ffffff; 
 * { box-sizing: border-box; }
 body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
   background: var(--bg); color: var(--fg); line-height: 1.5; }
-.wrap { max-width: 42rem; margin: 0 auto; padding: 1.5rem; }
+.wrap { max-width: 1366px; margin: 0 auto; padding: 1.5rem; }
 .card { background: var(--surface); border: 1px solid var(--border);
   border-radius: 0.75rem; padding: 1.25rem; margin-bottom: 1rem; overflow-x: auto; }
 h1 { font-size: 1.35rem; margin: 0 0 0.75rem; }

@@ -475,6 +475,11 @@ export const cashDays = sqliteTable(
       .references(() => stores.id, { onDelete: 'cascade' }),
     reportDate: integer('report_date', { mode: 'timestamp_ms' }).notNull(),
     openingCents: integer('opening_cents').notNull().default(0),
+    // 1 = el SALDO DÍA ANTERIOR fue corregido manualmente.
+    // 0 = se calcula automáticamente como el Total del día anterior.
+    openingManual: integer('opening_manual', { mode: 'boolean' })
+      .notNull()
+      .default(false),
     // NULL = arrastre automático del disponible MP de días anteriores.
     // Un valor (incluso 0) es una corrección manual para este día.
     mpOpeningCents: integer('mp_opening_cents'),

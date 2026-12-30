@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import type { Context, Next } from 'hono';
-import { and, asc, desc, eq, gte, isNotNull, isNull, like, lt, or, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, isNotNull, isNull, like, lt, lte, or, sql } from 'drizzle-orm';
 import type { AppEnv } from '../env';
 import type { SessionUser } from '../lib/session';
 import { dbOf, brandOf, requireAuth, requireRole } from '../middleware/auth';
@@ -1163,8 +1163,6 @@ function calcularTotalesCaja(data: DatosCaja, prevOpeningCents: number) {
   const totalEntradasCents =
     prevOpeningCents + totalTurnosCents + totalEntradasManualesCents;
   const totalDiaCents = totalEntradasCents - totalSalidasCents;
-  // Total Neto descuenta solo salidas tipo banco (no órdenes MP).
-  const totalNetoCents = totalDiaCents - salidasBancosCents;
 
   return {
     turnoManana,
@@ -1180,7 +1178,6 @@ function calcularTotalesCaja(data: DatosCaja, prevOpeningCents: number) {
     totalEntradasCents,
     totalSalidasCents,
     totalDiaCents,
-    totalNetoCents,
   };
 }
 
@@ -1254,33 +1251,163 @@ async function saldoMpAutomatico(
   return saldo;
 }
 
-async function obtenerCajaResumen(db: Db, storeId: number, selected: Date) {
+// Total del día de la fecha anterior, calculado con el arrastre completo:
+// cada día toma como SALDO DÍA ANTERIOR el Total del día previo, salvo que
+// ese día tenga una corrección manual de apertura (opening_manual = 1).
+async function totalDiaDiaAnterior(
+  db: Db,
+  storeId: number,
+  selected: Date,
+): Promise<number> {
   const anterior = prevDay(selected);
-  const [actual, previo, mpAutomaticoCents] = await Promise.all([
-    cargarDatosCaja(db, storeId, selected),
-    cargarDatosCaja(db, storeId, anterior),
-    saldoMpAutomatico(db, storeId, selected),
+  const [manualRows, minCash, minLine, minShift] = await Promise.all([
+    db
+      .select({
+        reportDate: cashDays.reportDate,
+        openingCents: cashDays.openingCents,
+      })
+      .from(cashDays)
+      .where(
+        and(
+          eq(cashDays.storeId, storeId),
+          eq(cashDays.openingManual, true),
+          lte(cashDays.reportDate, anterior),
+        ),
+      )
+      .orderBy(desc(cashDays.reportDate))
+      .limit(1),
+    db
+      .select({ min: sql<number | null>`min(${cashDays.reportDate})` })
+      .from(cashDays)
+      .where(
+        and(eq(cashDays.storeId, storeId), lte(cashDays.reportDate, anterior)),
+      ),
+    db
+      .select({ min: sql<number | null>`min(${cashLines.reportDate})` })
+      .from(cashLines)
+      .where(
+        and(eq(cashLines.storeId, storeId), lte(cashLines.reportDate, anterior)),
+      ),
+    db
+      .select({ min: sql<number | null>`min(${shiftReports.reportDate})` })
+      .from(shiftReports)
+      .where(
+        and(
+          eq(shiftReports.storeId, storeId),
+          lte(shiftReports.reportDate, anterior),
+        ),
+      ),
   ]);
 
-  // Si hay apertura guardada, es una corrección manual y tiene prioridad.
-  // Si no, arrastramos el efectivo contado al cierre; si no hubo cierre,
-  // usamos el Total Neto calculado del día anterior.
-  const totalesPrevios = calcularTotalesCaja(
-    previo,
-    previo.cash?.openingCents ?? 0,
-  );
-  const prevOpeningCents = actual.cash
+  const manual = manualRows[0];
+  let baseDate: Date;
+  let baseOpening: number;
+  if (manual) {
+    baseDate = dayStart(dateInput(new Date(manual.reportDate)))!;
+    baseOpening = manual.openingCents;
+  } else {
+    const mins = [minCash[0]?.min, minLine[0]?.min, minShift[0]?.min].filter(
+      (v): v is number => typeof v === 'number' && Number.isFinite(v),
+    );
+    if (mins.length === 0) return 0;
+    baseDate = dayStart(dateInput(new Date(Math.min(...mins))))!;
+    baseOpening = 0;
+  }
+
+  const [cashRango, linesRango, turnosRango] = await Promise.all([
+    db
+      .select()
+      .from(cashDays)
+      .where(
+        and(
+          eq(cashDays.storeId, storeId),
+          gte(cashDays.reportDate, baseDate),
+          lt(cashDays.reportDate, selected),
+        ),
+      ),
+    db
+      .select()
+      .from(cashLines)
+      .where(
+        and(
+          eq(cashLines.storeId, storeId),
+          gte(cashLines.reportDate, baseDate),
+          lt(cashLines.reportDate, selected),
+        ),
+      ),
+    db
+      .select()
+      .from(shiftReports)
+      .where(
+        and(
+          eq(shiftReports.storeId, storeId),
+          gte(shiftReports.reportDate, baseDate),
+          lt(shiftReports.reportDate, selected),
+        ),
+      ),
+  ]);
+
+  const cashPorDia = new Map<string, CashRow>();
+  for (const row of cashRango) cashPorDia.set(dateInput(row.reportDate), row);
+  const linesPorDia = new Map<string, LineRow[]>();
+  for (const row of linesRango) {
+    const k = dateInput(row.reportDate);
+    const arr = linesPorDia.get(k);
+    if (arr) arr.push(row);
+    else linesPorDia.set(k, [row]);
+  }
+  const turnosPorDia = new Map<string, DatosCaja['turnos']>();
+  for (const row of turnosRango) {
+    const k = dateInput(row.reportDate);
+    const arr = turnosPorDia.get(k);
+    if (arr) arr.push(row);
+    else turnosPorDia.set(k, [row]);
+  }
+
+  let totalAnterior = 0;
+  for (
+    let dia = baseDate;
+    dia.getTime() < selected.getTime();
+    dia = nextDay(dia)
+  ) {
+    const k = dateInput(dia);
+    const data: DatosCaja = {
+      cash: cashPorDia.get(k),
+      lineRows: linesPorDia.get(k) ?? [],
+      turnos: turnosPorDia.get(k) ?? [],
+    };
+    const opening =
+      dia.getTime() === baseDate.getTime() ? baseOpening : totalAnterior;
+    totalAnterior = calcularTotalesCaja(data, opening).totalDiaCents;
+  }
+  return totalAnterior;
+}
+
+async function obtenerCajaResumen(db: Db, storeId: number, selected: Date) {
+  const actual = await cargarDatosCaja(db, storeId, selected);
+  const [mpAutomaticoCents, previoAutomaticoCents] = await Promise.all([
+    saldoMpAutomatico(db, storeId, selected),
+    actual.cash?.openingManual
+      ? Promise.resolve(0)
+      : totalDiaDiaAnterior(db, storeId, selected),
+  ]);
+
+  // SALDO DÍA ANTERIOR = Total del día anterior, salvo corrección manual.
+  const prevOpeningCents = actual.cash?.openingManual
     ? actual.cash.openingCents
-    : (previo.cash?.closingCountedCents ?? totalesPrevios.totalNetoCents);
+    : previoAutomaticoCents;
   const totales = calcularTotalesCaja(actual, prevOpeningCents);
   const mpOpeningCents = actual.cash?.mpOpeningCents ?? mpAutomaticoCents;
   const mpAdjustmentCents = actual.cash?.mpAdjustmentCents ?? 0;
   // Saldo MP actual = saldo anterior - salidas tipo banco + ajuste manual
   const salidasBancosCents = totales.ventasMpDiaCents; // ya solo incluye salidas banco
   const saldoMpActualCents = mpOpeningCents - salidasBancosCents + mpAdjustmentCents;
+  // Total Neto = Total del día - SALDO ANTERIOR BANCO M. PAGO
+  const totalNetoCents = totales.totalDiaCents - saldoMpActualCents;
 
   return {
     ...totales,
+    totalNetoCents,
     cash: actual.cash,
     lineRows: actual.lineRows,
     turnos: actual.turnos,
@@ -1639,11 +1766,13 @@ operativaRoutes.post(
     const caja = await obtenerCajaResumen(db, access.storeId, fecha);
     const cambios: {
       openingCents?: number;
+      openingManual?: boolean;
       mpOpeningCents?: number;
       mpAdjustmentCents?: number;
     } = {};
     if (campo === 'apertura') {
       cambios.openingCents = importe;
+      cambios.openingManual = true;
     } else {
       // saldoMpActual = mpOpeningCents - salidasBancosCents + mpAdjustmentCents
       // => mpAdjustmentCents = nuevoValor - mpOpeningCents + salidasBancosCents
@@ -1661,6 +1790,7 @@ operativaRoutes.post(
         storeId: access.storeId,
         reportDate: fecha,
         openingCents: cambios.openingCents ?? caja.prevOpeningCents,
+        openingManual: cambios.openingManual ?? false,
         mpOpeningCents: cambios.mpOpeningCents ?? null,
         mpAdjustmentCents: cambios.mpAdjustmentCents ?? 0,
         status: 'open',
@@ -1763,7 +1893,7 @@ operativaRoutes.get('/operativa/caja/movimientos', async (c) => {
       </div>
       <p class="muted" style="font-size:0.85rem;margin-top:0.5rem">
         <strong>Movimiento</strong> = suma en su columna |
-        <strong>Banco (Mercado Pago)</strong> = no suma en su columna; en Salidas se traslada a la fila Banco (Mercado Pago) de Entradas y resta en Total Neto (también se auto-puebla desde órdenes MP) |
+        <strong>Banco (Mercado Pago)</strong> = no suma en su columna; en Salidas resta del SALDO ANTERIOR BANCO M. PAGO (también se auto-puebla desde órdenes MP) |
         <strong>Referencia</strong> = se muestra pero no suma en Salidas
       </p>
       <button type="submit">Guardá los movimientos</button>
@@ -2211,6 +2341,7 @@ operativaRoutes.post('/operativa/caja', async (c) => {
     storeId: access.storeId,
     reportDate: fecha,
     openingCents: apertura,
+    openingManual: true,
     status: 'open',
     openedBy: user.id,
     notes: notas || null,

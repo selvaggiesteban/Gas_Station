@@ -4172,7 +4172,7 @@ operativaRoutes.post('/operativa/rendicion', async (c) => {
       openingReading: r.opening,
       closingReading: r.closing,
       volume: r.closing - r.opening,
-      totalCents: Math.round((r.closing - r.opening) * 0), // price is in shiftReports.priceCents
+      totalCents: Math.round((r.closing - r.opening) * priceCents),
     })),
   );
 
@@ -4231,16 +4231,15 @@ operativaRoutes.get('/operativa/rendicion/:id', async (c) => {
     .from(shiftReportReadings)
     .where(eq(shiftReportReadings.reportId, report.id))
     .orderBy(asc(shiftReportReadings.manguera));
-  const totals = await db
-    .select({
-      total: sql<number>`coalesce(sum(${shiftReportReadings.totalCents}), 0)`,
-      volume: sql<number>`coalesce(sum(${shiftReportReadings.volume}), 0)`,
-    })
-    .from(shiftReportReadings)
-    .where(eq(shiftReportReadings.reportId, report.id))
-    .orderBy(asc(shiftReportReadings.manguera));
+  // Total de cada manguera = Volumen (m³) × Precio/m³.
+  // Se calcula en el momento para que también funcione con rendiciones
+  // viejas que quedaron guardadas con total_cents = 0.
+  const readingTotals = readings.map((r) => ({
+    ...r,
+    rowTotalCents: Math.round(r.volume * report.priceCents),
+  }));
 
-  const bodyRows = readings
+  const bodyRows = readingTotals
     .map(
       (r) => `<tr>
         <td style="${TD}">${r.manguera}</td>
@@ -4248,13 +4247,13 @@ operativaRoutes.get('/operativa/rendicion/:id', async (c) => {
         <td style="${TD}">${r.closingReading}</td>
         <td style="${TD}"><strong>${r.volume}</strong></td>
         <td style="${TD}">${formatArs(report.priceCents)}</td>
-        <td style="${TD}">${formatArs(r.totalCents)}</td>
+        <td style="${TD}">${formatArs(r.rowTotalCents)}</td>
       </tr>`,
     )
     .join('');
 
-  const totalCents = Number(totals[0]?.total ?? 0);
-  const totalVolume = Number(totals[0]?.volume ?? 0);
+  const totalCents = readingTotals.reduce((sum, r) => sum + r.rowTotalCents, 0);
+  const totalVolume = readingTotals.reduce((sum, r) => sum + r.volume, 0);
 
   const sobres = [
     { n: 1, cents: report.sobre1ImporteCents },
@@ -4680,7 +4679,7 @@ operativaRoutes.post('/operativa/rendicion/:id/editar', requireRole('admin', 'st
       openingReading: r.opening,
       closingReading: r.closing,
       volume: r.closing - r.opening,
-      totalCents: Math.round((r.closing - r.opening) * 0),
+      totalCents: Math.round((r.closing - r.opening) * priceCents),
     })),
   );
 
@@ -4774,13 +4773,17 @@ operativaRoutes.get(
       .from(shiftReportReadings)
       .where(eq(shiftReportReadings.reportId, report.id))
       .orderBy(asc(shiftReportReadings.manguera));
-    const readings = readingsRaw.map(rd => ({
-      ...rd,
-      openingReading: safe(rd.openingReading),
-      closingReading: safe(rd.closingReading),
-      volume: safe(rd.volume),
-      totalCents: safe(rd.totalCents),
-    }));
+    const readings = readingsRaw.map(rd => {
+      const volume = safe(rd.volume);
+      return {
+        ...rd,
+        openingReading: safe(rd.openingReading),
+        closingReading: safe(rd.closingReading),
+        volume,
+        // Total = Volumen (m³) × Precio/m³ (también para datos viejos en 0).
+        totalCents: Math.round(volume * r.priceCents),
+      };
+    });
     const cashier = report.cashierId
       ? await db
           .select({ name: users.name })

@@ -997,12 +997,12 @@ describe('operativa', () => {
     expect(m1.manguera).toBe(1);
     expect(m1.product).toBe('gnc');
     expect(m1.volume).toBe(250);
-    expect(m1.total_cents).toBe(0); // precio está en shift_reports.price_cents
+    expect(m1.total_cents).toBe(0); // precio 0 en BD de test => total 0
     const m2 = readings.results[1]!;
     expect(m2.manguera).toBe(2);
     expect(m2.product).toBe('gnc');
     expect(m2.volume).toBeCloseTo(125.5, 5);
-    expect(m2.total_cents).toBe(0); // precio está en shift_reports.price_cents
+    expect(m2.total_cents).toBe(0); // precio 0 en BD de test => total 0
 
     const detalle = await get(
       `/operativa/rendicion/${report!.id}`,
@@ -1854,5 +1854,32 @@ describe('impresión PDF (endpoints /print)', () => {
     const html = await detalle.text();
     expect(html).toContain(`/operativa/rendicion/${id}/print`);
     expect(html).toContain('>Imprimir<');
+  });
+
+  it('gestor: el detalle de rendición calcula Total = Volumen (m³) × Precio/m³', async () => {
+    const gestor = await registerAs(
+      'Gestor Rend Total',
+      uniqueEmail('gestor-rend-total'),
+      'store_manager',
+    );
+    const id = await crearRendicion(gestor, '2026-11-25');
+
+    const detalle = await get(`/operativa/rendicion/${id}`, gestor);
+    expect(detalle.status).toBe(200);
+    const html = await detalle.text();
+    // Precio GNC de la tienda: 69900 cents ($699,00) por m³.
+    // Manguera 1: 50 m³ × $699,00 = $34.950,00
+    // Manguera 2: 40 m³ × $699,00 = $27.960,00
+    // Suma del detalle: 90 m³ × $699,00 = $62.910,00
+    expect(html).toContain(formatArs(3495000));
+    expect(html).toContain(formatArs(2796000));
+    expect(html).toContain(formatArs(6291000));
+
+    const readings = await env.DB.prepare(
+      'select total_cents from shift_report_readings where report_id = ? order by manguera',
+    )
+      .bind(id)
+      .all<{ total_cents: number }>();
+    expect(readings.results.map((r) => r.total_cents)).toEqual([3495000, 2796000]);
   });
 });
